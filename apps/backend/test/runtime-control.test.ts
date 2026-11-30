@@ -376,7 +376,7 @@ test('runtime loads its own role and safely serializes data without a second tem
   assert.throws(() => renderV2Prompt('runtime', {}), /INPUT_MISSING/)
 })
 
-test('delegation guidance recommends only active plan nodes that explicitly grant delegation', () => {
+test('delegation guidance highlights active grants and independent branches', () => {
   const task = {
     taskId: 'root', stateRevision: 1, planRevision: 1, goal: 'two independent reads', requiredActions: [], requiredEvidenceRefs: [], uncertainties: [],
     tasks: [
