@@ -188,6 +188,17 @@ function mutationOperations(value: unknown): string[] {
   return [...new Set(matches.map(item => item.toLowerCase()))].slice(0, 32)
 }
 
+function appworldMutationOperations(value: unknown): string[] {
+  const text = typeof value === 'string'
+    ? value
+    : isObject(value) && typeof value.code === 'string' ? value.code : ''
+  if (!text) return []
+  const matches = [...text.matchAll(/apis\.[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)]
+    .map(match => match[1] ?? '')
+    .filter(operation => /^(?:create|add|update|delete|remove|send|like|comment|request|terminate|cancel)[A-Za-z0-9_]*$/i.test(operation))
+  return [...new Set(matches.map(item => item.toLowerCase()))].slice(0, 32)
+}
+
 function literalTargetRefs(value: unknown): string[] {
   const text = typeof value === 'string'
     ? value
@@ -242,7 +253,9 @@ export function createSideEffectIntent(input: {
     ...collectTargetRefs(input.arguments),
     ...(input.toolName === 'appworld_execute' ? literalTargetRefs(input.arguments) : []),
   ])]
-  const operations = mutationOperations(input.arguments)
+  const operations = input.toolName === 'appworld_execute'
+    ? appworldMutationOperations(input.arguments)
+    : mutationOperations(input.arguments)
   const verificationPlanId = `verification:${input.id}`
   const knownEntityIds = new Set(input.knownEntityIds ?? [])
   const unknownLiteralTarget = input.toolName === 'appworld_execute'

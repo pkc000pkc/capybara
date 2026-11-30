@@ -5788,8 +5788,9 @@ export class RuntimeLoop extends Loop {
         logLifecycle(controller.signal.aborted ? 'cancelled' : 'failed')
         if (error instanceof LlmToolArgumentsError && error.callCount === 1 && !controller.signal.aborted
           && this.generation === generation && this.taskControl.taskId === requestBinding.taskId
-          && this.taskControl.stateRevision === requestBinding.stateRevision && !modelTools.some(tool => tool.name === error.toolName)) {
-          if (controlCarrier && error.toolName === CONTROL_CARRIER.name) {
+          && this.taskControl.stateRevision === requestBinding.stateRevision) {
+          const nativeTool = modelTools.some(tool => tool.name === error.toolName)
+          if (controlCarrier && error.toolName === CONTROL_CARRIER.name && !nativeTool) {
             const rejected = this.createArtifact('model-response', 'Malformed control carrier response', {
               argumentsText: error.argumentsText, usage: error.usage ?? {}, error: error.message,
             }, correlationId)
@@ -5798,7 +5799,9 @@ export class RuntimeLoop extends Loop {
             if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, rejected.id, '',
               'The control carrier arguments were malformed. Return one ControlEnvelopeV2 JSON object with the current binding.', true)) return
           }
-          const intent = capabilityProjection.execution.allowedDecisions.find(decision => decision !== 'tool_call' && decision === error.toolName)
+          const intent = !nativeTool
+            ? capabilityProjection.execution.allowedDecisions.find(decision => decision !== 'tool_call' && decision === error.toolName)
+            : undefined
           if (intent) {
             const rejected = this.createArtifact('model-response', 'Malformed native control response', {
               toolName: error.toolName, argumentsText: error.argumentsText, usage: error.usage ?? {}, error: error.message,
@@ -5806,6 +5809,15 @@ export class RuntimeLoop extends Loop {
             this.addUsage(error.usage ?? {})
             step.detail = { ...step.detail, responseArtifactId: rejected.id }
             if (this.retryControlTransport(step, correlationId, llmConfig.maxRetries, rejected.id, intent, true)) return
+          }
+          if (nativeTool) {
+            const rejected = this.createArtifact('model-response', 'Malformed native tool response', {
+              toolName: error.toolName, argumentsText: error.argumentsText, usage: error.usage ?? {}, error: error.message,
+            }, correlationId)
+            this.addUsage(error.usage ?? {})
+            step.detail = { ...step.detail, responseArtifactId: rejected.id, malformedNativeTool: error.toolName }
+            if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, rejected.id, '',
+              `The native call for ${JSON.stringify(error.toolName)} was rejected before execution because its arguments were not valid JSON. Retry the same intent with one JSON object matching the currently projected tool schema. Use JSON string escaping, with no markdown, comments, trailing commas, unescaped newlines, or additional actions.`)) return
           }
         }
         throw this.modelInvocationError(error)
@@ -5979,6 +5991,9 @@ export class RuntimeLoop extends Loop {
       try {
         this.validateCapabilityCalls(calls, capabilityProjection)
       } catch (error) {
+        if (error instanceof RuntimeStageError && error.code === 'APPWORLD_WORKFLOW_REQUIRED'
+          && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, '',
+            'Native batch rejected (APPWORLD_WORKFLOW_REQUIRED). No AppWorld call from that batch ran. Submit one execute_workflow call and place the predictable AppWorld execution chain in its steps. Preserve the completed observations and use the current request binding.')) return
         if (error instanceof RuntimeStageError && ['CHILD_PLAN_DELEGATION_MUST_BE_EXCLUSIVE', 'RUNTIME_PLANNING_CALL_MUST_BE_EXCLUSIVE'].includes(error.code)) {
           const advice = error.code === 'RUNTIME_PLANNING_CALL_MUST_BE_EXCLUSIVE'
             ? 'For an independent planning round submit request_planning alone. If just verifying an active node, use complete_plan_nodes with its actual action receipts and the current binding.'

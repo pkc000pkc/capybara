@@ -1193,12 +1193,23 @@ test('a planning response with a wait payload is repaired in the original run', 
   } finally { f.close() }
 })
 
-test('malformed transport for a sole control decision is repairable while native tool arguments fail closed', async () => {
+test('malformed transport for a sole control decision and a single native tool is repairable', async () => {
   for (const attempt of [{ name: 'propose_plan', count: 1, recover: true },
-    { name: 'propose_plan', count: 2, recover: false }, { name: 'stage_read', count: 1, recover: false }]) {
+    { name: 'propose_plan', count: 2, recover: false }, { name: 'stage_read', count: 1, recover: true }]) {
     let calls = 0
     const f = fixture(request => {
       if (++calls === 1) throw new LlmToolArgumentsError(attempt.name, '{bad', attempt.count)
+      if (attempt.name === 'stage_read') {
+        assert.equal(request.responseFormat, 'text')
+        assert.ok(request.tools?.some(tool => tool.name === 'stage_read'))
+        if (calls === 2) {
+          const repairMessage = [...request.messages].reverse().find(message =>
+            message.role === 'user' && /native call.*stage_read.*not valid JSON/i.test(message.content))
+          assert.ok(repairMessage)
+          return call('stage_read', 'repaired-native-call')
+        }
+        return ask(request)
+      }
       assert.equal(request.responseFormat, 'text')
       assert.deepEqual(request.tools, [])
       assert.match(request.messages.at(-1)!.content, /RUNTIME_CONTROL_TRANSPORT.*malformed arguments.*propose_plan/)
@@ -1207,9 +1218,10 @@ test('malformed transport for a sole control decision is repairable while native
     })
     try {
       const done = f.wait(attempt.recover ? 'paused' : 'failed'); f.start(attempt.name === 'propose_plan'); await done
-      assert.equal(calls, attempt.recover ? 2 : 1)
+      assert.equal(calls, attempt.name === 'stage_read' ? 3 : attempt.recover ? 2 : 1)
       if (!attempt.recover) assert.equal(f.loop.exportState().snapshot.run.failure?.code, 'MODEL_PROTOCOL_ERROR')
-      assert.ok(!f.events.some(event => event.type === 'tool.call.started'))
+      if (attempt.name === 'stage_read') assert.ok(f.events.some(event => event.type === 'tool.call.started'))
+      else assert.ok(!f.events.some(event => event.type === 'tool.call.started'))
     } finally { f.close() }
   }
 })

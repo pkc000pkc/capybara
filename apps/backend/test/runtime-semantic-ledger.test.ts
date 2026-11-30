@@ -175,6 +175,16 @@ test('read-only AppWorld execution verifies without requiring the completion pro
   assert.equal(state.transactionPhase, 'verified')
 })
 
+test('read-only AppWorld helper code does not look like a mutation', () => {
+  const created = createSideEffectIntent({
+    id: 'intent-read-only-helper', runId: 'run-1', stepId: 'step-1', callId: 'call-1', toolName: 'appworld_execute',
+    arguments: { code: 'rows = []\nrows.extend(apis.spotify.show_song_library())\nids = set()\nids.update(item["song_id"] for item in rows)' },
+    sideEffects: 'external', sourceRefs: [], createdAt: '2026-11-29T00:00:00.000Z',
+  })
+  assert.ok(created)
+  assert.deepEqual(created.intent.mutationOperations, [])
+})
+
 test('failed side effects enter reconciliation instead of verified', () => {
   const created = createSideEffectIntent({
     id: 'intent-failed', runId: 'run-1', stepId: 'step-1', callId: 'call-1', toolName: 'send_message',
