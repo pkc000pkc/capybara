@@ -95,6 +95,8 @@ node .\scripts\run_experiment.mjs --dataset appworld-test-challenge-all-scenario
 node .\scripts\summarize_benchmark.mjs --runs <normal-run-id>,<challenge-run-id>
 ```
 
+汇总脚本默认只接受 `repetitions=1` 的运行，并将结果标记为 `pass@1`。研究性多次尝试需要显式追加 `--allow-pass-at-k`，这类结果不用于官方单次尝试分数。
+
 The `--project-context` option checks the frozen Project Context against task IDs, answers, and
 private Ground Truth references before a closed-book run starts. It reports only hashed matches.
 

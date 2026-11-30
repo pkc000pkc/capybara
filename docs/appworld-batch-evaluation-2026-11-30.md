@@ -47,3 +47,7 @@
 现已调整为：当前投影包含 `delegate_task`，且存在两个或以上无依赖活动节点时，`delegationGuidance.recommended` 为 `true`。该信号仍然只建议先修订计划，不授予委派权限。实际调用继续要求活动计划节点、能力投影、只读子任务授权和父代理等待屏障。
 
 本修正已通过运行时控制回归测试和后端类型检查。额度窗口恢复后，使用未改变的训练样本集合复跑，记录 `delegationGuidance`、`delegate_task`、子任务状态和结果消费情况，再判断 A2A 触发率是否改善。
+
+## pass@1 汇总门禁
+
+AppWorld 汇总脚本现在默认要求每个运行的 `config.repetitions` 等于 `1`，并在汇总结果中写入 `evaluationProtocol: "pass@1"`。多次尝试只允许通过显式 `--allow-pass-at-k` 进入研究性汇总，不能被误当作官方单次尝试分数。

@@ -5,10 +5,15 @@ function parseArgs(argv) {
   const options = { backend: 'http://127.0.0.1:3005', project: '.' }
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
-    const value = argv[index + 1]
-    if (!argument.startsWith('--') || !value || value.startsWith('--')) throw new Error(`invalid argument: ${argument}`)
-    index += 1
+    if (!argument.startsWith('--')) throw new Error(`invalid argument: ${argument}`)
     const key = argument.slice(2)
+    if (key === 'allow-pass-at-k') {
+      options.allowPassAtK = true
+      continue
+    }
+    const value = argv[index + 1]
+    if (!value || value.startsWith('--')) throw new Error(`invalid argument: ${argument}`)
+    index += 1
     if (key === 'backend') options.backend = value
     else if (key === 'project') options.project = value
     else if (key === 'runs') options.runIds = value.split(',').map((item) => item.trim()).filter(Boolean)
@@ -45,6 +50,10 @@ async function main() {
   if (!options.runIds?.length) throw new Error('--runs requires comma-separated experiment Run IDs')
   const runs = await Promise.all(options.runIds.map((id) => request(runUrl(options, id))))
   if (runs.some((run) => run.status !== 'completed')) throw new Error('all benchmark runs must be completed')
+  const nonPassAt1 = runs.filter((run) => Number(run.config?.repetitions ?? 1) !== 1)
+  if (nonPassAt1.length && !options.allowPassAtK) {
+    throw new Error(`pass@1 summary requires repetitions=1 for every run. Use --allow-pass-at-k only for research runs: ${nonPassAt1.map((run) => run.id).join(', ')}`)
+  }
   const modelKeys = new Set(runs.map((run) => `${run.model.provider}:${run.model.protocol}:${run.model.model}:${run.project.commitSha}`))
   if (modelKeys.size !== 1) throw new Error('benchmark runs do not share one model and project commit')
   const difficulty = {}
@@ -59,6 +68,7 @@ async function main() {
   const report = {
     generatedAt: new Date().toISOString(),
     benchmark: 'appworld',
+    evaluationProtocol: options.allowPassAtK ? 'research-pass-at-k' : 'pass@1',
     model: runs[0].model,
     project: runs[0].project,
     runs: runs.map((run) => ({
