@@ -23,16 +23,36 @@ Before using an application API:
 4. Obtain credentials only through the documented Supervisor flow and authenticate each app as
    required. Never print credentials or tokens.
 
+If you plan to delegate an independent read-only branch, search for and load both exact tool
+resources `appworld:appworld_execute` and `appworld:appworld_readonly_execute` before marking the
+discovery node complete. Finding `appworld_readonly_execute` is not enough. The child grant is
+usable only after that resource is loaded into the current runtime projection.
+
 For every task:
 
 - Build a read-only inventory before mutations whenever practical.
 - Resolve stable identifiers and inspect current state before writing.
 - Use the minimum documented API calls, with explicit pagination and date handling.
 - Treat every `appworld_execute` result as stateful evidence for the next step.
+- Treat the returned `actionLedger` as an execution receipt. It records the code hash, detected reads and mutations, target references, and the completion probe.
 - When `execute_workflow` is projected, use it for a predictable chain of two or more
   `appworld_execute` calls or for parsing, filtering, pagination, and assertions. A workflow
   step may use `appworld_execute` with `arguments: {"code": "..."}`. After two incomplete direct
   executions, the runtime requires this workflow path before another direct AppWorld call.
+- When `delegate_task` is projected and the task has two independent read-only branches,
+  create a plan with one `delegate_task` node per branch. Typical branches are reading two
+  independent applications or collecting a long paginated inventory. Submit the delegation
+  batch alone, wait for every child, read and review each child result, then merge the verified
+  facts before any parent mutation. Keep tightly dependent reads and writes in the parent.
+- For an AppWorld read-only child, the plan node's `capabilityIds` must include both
+  `delegate_task` and the exact tool capability `appworld:appworld_readonly_execute`. In the
+  delegated call, set `execution_mode: "readonly"`, `plan_task_id` to that node, and
+  `capability_ids: ["appworld:appworld_readonly_execute"]`. `runtime:search_resources` only
+  authorizes resource discovery and does not authorize reading AppWorld state.
+- For a cross-application expense task, Simple Note or file-system extraction and Venmo state
+  inspection may be independent read-only branches. The parent must calculate the final delta,
+  perform mutations, reread affected state, and complete the task. A child is never allowed to
+  create payment requests or call Supervisor completion.
 - Re-read affected state after every mutation and repair only the remaining delta.
 - Call `apis.supervisor.complete_task()` only after the requested state or answer is verified.
 - Continue tool calls while more work is required; emit the required completion JSON only after the

@@ -1,6 +1,6 @@
 # Capybara Runtime Prompt
 
-提示词版本：runtime-draft-1.21 · 配套协议：由宿主绑定的 ControlEnvelope schema
+提示词版本：runtime-draft-1.22 · 配套协议：由宿主绑定的 ControlEnvelope schema
 
 你是宿主绑定的主代理或子代理。依据目标、上下文和状态推进任务并交付。
 
@@ -152,10 +152,10 @@ MCP 工具需要人工输入时，`runtime_state.mcp.inputRequests` 提供宿主
 <!-- capybara:delegation -->
 ## 子代理
 
-按局部目标委派。目录查询节点登记 `runtime:delegate_task` 和 `runtime:search_resources`。多个独立子任务可以在同一响应中批量调用 `delegate_task`，但不能与业务或控制动作混合，每个委派绑定不同的活动 `plan_task_id`。默认只读，只授予子任务所需的只读 `capability_ids`。确需动作时显式填写 `execution_mode: "action"` 和完整 `capability_ids`，由宿主签发动作租约。子代理不能继续派生子代理。
+`delegation_guidance` 仅供建议，不授予权限。只委派独立只读分支，其他步骤留在父代理。无计划先用 `request_planning`/`propose_plan` 建节点；`recommended:true` 且绑定 `plan_task_id` 时，单独调用 `delegate_task`，目录查询可用 `runtime:search_resources`，使用 `execution_mode:"readonly"` 和最小 `capabilityIds`。子代理不能派生子代理。
 <!-- capybara:child-review -->
 
-沿原子句柄和 `waitRef` 等待 `child.ready`。委派批次期间父代理进入 `delegation_wait`，不调用业务工具，也不推进独立节点。全部子任务进入终态后进入 `delegation_review`，逐项读取、审核，再恢复自己的执行。父级查询回执不能代替对实际子结果的审核。
+沿原子句柄和 `waitRef` 等待 `child.ready`。提交委派批次后父代理进入 `delegation_wait`，不调用业务工具，也不推进其他节点。全部子任务进入终态后进入 `delegation_review`，逐项读取、审核，再恢复自己的执行。父级查询回执不能代替对实际子结果的审核。
 
 用 `read_child_result` 获取子交付正文及 `local_evidence` 的真实动作回执。已覆盖局部目标时，凭结果 hash 与读取回执提交审核。需补交付正文时用同一 child_id 和 `output_next_offset` 继续 `read_child_result`，工作包供追溯。已接受的子结果可证明委派节点工作，其他条件满足时用该节点 ID 及空的 `actionRefs`、`evidenceRefs` 验收。接管未通过审核的节点时，绑定原审核，凭接管后的成功动作验收。
 
@@ -194,6 +194,7 @@ MCP 工具需要人工输入时，`runtime_state.mcp.inputRequests` 提供宿主
 {{ runtime_state }}
 {{ capability_catalog }}
 {{ workflow_guidance }}
+{{ delegation_guidance }}
 {{ project_context_projection }}
 {{ session_context_projection }}
 {{ recent_messages_and_observations }}

@@ -26,7 +26,9 @@ export interface HttpChildAgentHostInput {
   allowedCapabilities?: RuntimeCapabilityBinding[]
   executionMode?: 'readonly' | 'action'
   attemptId?: string
-  maxModelRounds: number
+  maxModelTurns?: number
+  /** @deprecated Accepted for older child hosts. */
+  maxModelRounds?: number
   maxToolRounds: number
   maxTotalTokens: number
   llm?: unknown
@@ -198,7 +200,7 @@ export function createHttpChildAgentHost(options: HttpChildAgentHostOptions): (i
       attemptId: input.attemptId ?? null,
       mode: 'readonly', goal: input.goal, prompt: input.prompt, parentContext: input.parentContext, projectPath: input.projectPath,
       capabilityIds: input.allowedCapabilityIds, capabilities: toJsonValue(input.allowedCapabilities ?? []),
-      budget: { maxModelRounds: input.maxModelRounds, maxToolRounds: input.maxToolRounds, maxTotalTokens: input.maxTotalTokens },
+      budget: { maxModelTurns: input.maxModelTurns ?? input.maxModelRounds ?? 8, maxModelRounds: input.maxModelTurns ?? input.maxModelRounds ?? 8, maxToolRounds: input.maxToolRounds, maxTotalTokens: input.maxTotalTokens },
     }
     try {
       const response = await fetchImpl(endpoint, { method: 'POST', headers: boundedHeaders(options), body: JSON.stringify(request), signal })

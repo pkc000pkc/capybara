@@ -98,7 +98,7 @@ export const INTERNAL_RESOURCE_TOOLS: InternalResourceToolDefinition[] = [
   {
     name: 'delegate_task',
     descriptionVariable: 'a2a_delegate_tool_description',
-    defaultDescription: 'Delegate read-only work: async returns a durable handle; sync waits for a result or input. Continue independent work, then wait on child.ready, read_child_result and review via consume_child_result before finishing.',
+    defaultDescription: 'Delegate one bounded read-only subtask when the parent has an independent branch or an expensive read-only inventory. Bound the child with max_model_turns and max_tool_rounds. Token use remains metered by the host and subject to a hard gate. Submit delegation alone, wait for child.ready, read_child_result, and review with consume_child_result before continuing. Do not delegate tightly coupled sequential actions.',
     sideEffects: 'none',
     replay: 'safe',
     parameters: {
@@ -111,9 +111,8 @@ export const INTERNAL_RESOURCE_TOOLS: InternalResourceToolDefinition[] = [
         plan_task_id: { type: 'string', minLength: 1, maxLength: 512 },
         timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 },
         capability_ids: { type: 'array', items: { type: 'string', minLength: 1 }, uniqueItems: true, maxItems: 64 },
-        max_model_rounds: { type: 'integer', minimum: 1, maximum: 32 },
+        max_model_turns: { type: 'integer', minimum: 1, maximum: 32 },
         max_tool_rounds: { type: 'integer', minimum: 1, maximum: 32 },
-        max_total_tokens: { type: 'integer', minimum: 1000, maximum: 256000 },
       },
       required: ['goal', 'prompt'],
       additionalProperties: false,

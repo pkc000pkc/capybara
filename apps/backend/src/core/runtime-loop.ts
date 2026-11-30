@@ -60,7 +60,7 @@ import { MCP_INPUT_RESPONDED, type McpInputContinuation, type McpInputData } fro
 import { mcpVerificationOutcome, type McpOperation } from '#core/mcp/operations'
 import { BRANCH_EVIDENCE, BRANCH_HUMAN_REPLY, MCP_OPERATION_SETTLED, RuntimeWaitStore, type PreparedWait } from '#core/runtime-wait-store'
 import { RuntimeChildService, type ChildWorker } from '#core/runtime-child-service'
-import { childAssignment, terminalChild, type ChildActionRequest, type ChildActionResult, type ChildBinding, type ChildRecord, type ChildSpec, type ParentTakeoverAction } from '#core/runtime-child-store'
+import { childAssignment, childModelTurnLimit, terminalChild, type ChildActionRequest, type ChildActionResult, type ChildBinding, type ChildRecord, type ChildSpec, type ParentTakeoverAction } from '#core/runtime-child-store'
 import { parseClientCommand } from '#protocol/runtime-protocol'
 import type { RuntimeBranchBlock, RuntimeControlDecision, RuntimeEvidenceRequest, RuntimeWaitSpec, RuntimeWaitSubscription, RuntimeWaitsState, RuntimeWaitSignal, RuntimeRequestBinding } from '#protocol/runtime-protocol'
 import type { ToolCallRequest, ToolCallResult } from '#core/tools/types'
@@ -85,7 +85,7 @@ function isInside(root: string, target: string): boolean {
 
 import { INTERNAL_RESOURCE_TOOLS } from '#core/runtime-resource-tools'
 import { bindRuntimeSkillActivation, selectRuntimeSkills } from '#core/runtime-skill-projection'
-import { assertRuntimeCapabilityCall, assertRuntimeDecision, capabilityAccessDenial, capabilityHash, hasRunnableBranch, projectRuntimeCapabilities, runtimeCapabilityBinding, runtimeExecutionState, runtimeHumanQuestionTargets, RuntimeCapabilityError, selectRuntimeCapabilities, type RuntimeCapability } from '#core/runtime-capability-projection'
+import { assertRuntimeCapabilityCall, assertRuntimeDecision, capabilityAccessDenial, capabilityHash, hasRunnableBranch, projectRuntimeCapabilities, runtimeCapabilityBinding, runtimeDelegationGuidance, runtimeExecutionState, runtimeHumanQuestionTargets, RuntimeCapabilityError, selectRuntimeCapabilities, type RuntimeCapability } from '#core/runtime-capability-projection'
 import type { RuntimeCapabilityAuthorization, RuntimeCapabilityBinding, RuntimeCapabilityProjection, RuntimeChildAssignment, RuntimeExecutionState, RuntimePlanTask, RuntimeTaskControl } from '#protocol/runtime-protocol'
 import { createHttpBrowserExecutor } from '#core/http-browser-executor'
 import { createDefaultMarketResearchService } from '#core/stock-market-research-factory'
@@ -185,6 +185,7 @@ import {
   type RuntimeFailurePhase,
   type RuntimeModelRetry,
   type RuntimeObservation,
+  type RuntimeSemanticState,
   type RuntimePluginsState,
   type RuntimeSnapshot,
   type RuntimeSkillsState,
@@ -229,6 +230,7 @@ import { RuntimeActivityState } from '#core/runtime-activity-state'
 import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-policy'
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
+import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -360,7 +362,7 @@ export interface RuntimeLoopOptions {
     allowedCapabilities?: RuntimeCapabilityBinding[]
     executionMode?: 'readonly' | 'action'
     attemptId?: string
-    maxModelRounds: number
+    maxModelTurns: number
     maxToolRounds: number
     maxTotalTokens: number
     authorizeAction?: (request: ChildActionRequest) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt
@@ -646,6 +648,7 @@ export class RuntimeLoop extends Loop {
   private readonly contextItems: RuntimeContextRevision[] = []
   private effectiveContextItems: RuntimeEffectiveContextRevision[] = []
   private observations: RuntimeObservation[] = []
+  private semanticState: RuntimeSemanticState = createRuntimeSemanticState()
   private readonly breakpointItems: RuntimeBreakpoint[] = []
   private checkpoints: RuntimeCheckpoint[] = []
   private activeContextRevisionId?: string
@@ -1291,6 +1294,7 @@ export class RuntimeLoop extends Loop {
         revision: this.observationRevision,
         items: this.observations,
       },
+      semanticState: this.semanticState,
       checkpoints: {
         revision: this.checkpointRevision,
         items: this.checkpoints.map((checkpoint) => this.checkpointMeta(checkpoint)),
@@ -1393,6 +1397,7 @@ export class RuntimeLoop extends Loop {
       mcp: { ...this.mcp.exportState(), activeToolIds: [...new Set([...this.mcpActiveToolIds, ...this.tools.items.filter(tool => tool.origin?.type === 'mcp').map(tool => tool.id)])] },
       contextScopes: this.contextScopesState,
       contextTrainingSamples: this.contextTrainingRecorder.snapshot(),
+      semanticState: clone(this.semanticState),
       ...(this.browserGateway ? { browserGateway: this.browserGateway.exportState() } : {}),
       ...(this.browserGateway ? { browserContexts: this.browserContextStates() } : {}),
       ...this.runtimeActivityState.snapshot(),
@@ -1932,6 +1937,7 @@ export class RuntimeLoop extends Loop {
     this.contextItems.splice(0, this.contextItems.length, ...clone(snapshot.contexts.items))
     this.effectiveContextItems = clone(snapshot.effectiveContexts.items)
     this.observations = clone(snapshot.observations.items)
+    this.semanticState = clone(state.semanticState ?? snapshot.semanticState ?? createRuntimeSemanticState())
     this.breakpointItems.splice(0, this.breakpointItems.length, ...clone(snapshot.breakpoints.items))
 
     this.activeContextRevisionId = snapshot.contexts.activeId
@@ -3070,6 +3076,7 @@ export class RuntimeLoop extends Loop {
     this.activeContextRevisionId = retainedContext?.id
     this.pendingContextRevisionId = undefined
     this.observations = []
+    this.semanticState = createRuntimeSemanticState()
     this.artifactRevision += 1
     this.contextRevision += 1
     this.effectiveContextRevision += 1
@@ -3580,6 +3587,7 @@ export class RuntimeLoop extends Loop {
     this.effectiveContextItems = clone(checkpoint.effectiveContexts)
     this.effectiveContextRevision += 1
     this.observations = clone(checkpoint.observations)
+    this.semanticState = clone(checkpoint.semanticState ?? createRuntimeSemanticState())
     this.observationRevision += 1
     this.pendingToolCalls = new Map(clone(checkpoint.pendingToolCalls))
     this.pendingWorkflowCalls = new Map(clone(checkpoint.pendingWorkflowCalls ?? []))
@@ -6491,12 +6499,36 @@ export class RuntimeLoop extends Loop {
     }
   }
 
+  /**
+   * A synchronous delegation mutates child assignments before the next member
+   * of a same-response delegation batch reaches the runner. Rebind only that
+   * later delegation against the fresh state and keep all other stale actions
+   * fail-closed.
+   */
+  private refreshBatchedDelegationAuthorization(step: TimelineStep, request: ToolCallRequest): ToolCallRequest {
+    const authorization = request.authorization
+    if (request.name !== 'delegate_task' || !authorization || authorization.admittedStateRevision === this.taskControl.stateRevision) return request
+    const previousModel = this.timeline.slice(0, step.index).reverse().find(item => item.type === 'model')
+    const batchSibling = this.timeline.slice((previousModel?.index ?? -1) + 1, step.index).some(item =>
+      item.type === 'tool'
+      && item.status === 'success'
+      && item.detail?.toolName === 'delegate_task'
+      && item.detail?.capabilityProjectionId === authorization.projection.id)
+    if (!batchSibling) return request
+    const binding = { ...authorization.projection.request, requestId: step.id, stateRevision: this.taskControl.stateRevision }
+    const projection = projectRuntimeCapabilities(this.taskControl, binding, this.availableToolCapabilities(), { allowBatchedDelegation: true })
+    if (!projection.bindings.some(capability => capability.name === 'delegate_task')) return request
+    step.detail = { ...(step.detail ?? {}), capabilityProjectionId: projection.id, capabilityRequestId: projection.request.requestId,
+      capabilityPhase: projection.execution.phase }
+    return { ...request, authorization: { projection, admittedStateRevision: this.taskControl.stateRevision } }
+  }
+
   private async executeToolStep(
     step: TimelineStep,
     correlationId: string,
     generation: number,
   ): Promise<void> {
-    const pendingRequest = this.pendingToolCalls.get(step.id)
+    let pendingRequest = this.pendingToolCalls.get(step.id)
     if (!pendingRequest) throw new Error(`tool request is missing for timeline step ${step.id}`)
     const workflowPlanId = typeof step.detail?.workflowPlanId === 'string'
       ? step.detail.workflowPlanId
@@ -6526,7 +6558,11 @@ export class RuntimeLoop extends Loop {
     const recordedMcp = this.recoverableMcpStep(step, pendingRequest)
     const recordedWorkflowForm = workflowPlanId && workflowNodeId && this.sessionId && this.run.runId
       ? this.projectContextStore.commits.mcpInputs.workflowFormState(this.waitBinding(), workflowPlanId, workflowNodeId, pendingRequest.id) : undefined
-    if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
+    if (!recordedMcp && !recordedWorkflowForm) {
+      pendingRequest = this.refreshBatchedDelegationAuthorization(step, pendingRequest)
+      this.pendingToolCalls.set(step.id, pendingRequest)
+      this.validatePendingCapabilities(pendingRequest)
+    }
     if (workflowPlanId && ['resume_mcp_input', 'resume_mcp_write_input'].includes(pendingRequest.name)) throw new Error('MCP_FORM_CONTINUATION_REQUIRES_DIRECT_TOOL_CALL')
     this.childExecution?.assertAuthority()
     let request = pendingRequest
@@ -6607,6 +6643,50 @@ export class RuntimeLoop extends Loop {
       if (!this.childExecution?.authorizeAction) throw new RuntimeStageError('runtime', 'CHILD_ACTION_LEASE_UNAVAILABLE', 'action child has no runtime action lease authority', false)
       this.childExecution.authorizeAction({ callId: request.id, toolName: request.name, capabilityId: actionCapabilityId, argumentHash: actionArgumentHash })
     }
+    const semanticSideEffect = createSideEffectIntent({
+      id: `intent:${this.run.runId}:${request.id}`,
+      runId: this.run.runId as string,
+      stepId: step.id,
+      callId: request.id,
+      toolName: request.name,
+      arguments: argumentsValue,
+      sideEffects: projectTool?.sideEffects ?? internalTool?.sideEffects ?? 'none',
+      sourceRefs: this.observations
+        .filter(observation => observation.status === 'completed' && observation.resultArtifactId)
+        .slice(-16)
+        .map(observation => observation.resultArtifactId as string),
+      knownEntityIds: this.semanticState.observations.flatMap(observation => observation.entitySnapshots.map(snapshot => snapshot.entityId)),
+      createdAt: startedAt,
+    })
+    if (semanticSideEffect) {
+      this.semanticState = {
+        ...this.semanticState,
+        revision: this.semanticState.revision + 1,
+        transactionPhase: 'prepared',
+        sideEffectIntents: [...this.semanticState.sideEffectIntents, semanticSideEffect.intent],
+        verificationPlans: [...this.semanticState.verificationPlans, semanticSideEffect.verification],
+        operationBundle: {
+          ...(this.semanticState.operationBundle ?? {
+            id: `operation-bundle:${this.run.runId}`,
+            taskId: this.run.runId as string,
+            runId: this.run.runId as string,
+            phase: 'observed' as const,
+            inputSnapshotRefs: [],
+            derivedSetRefs: [],
+            sideEffectIntentRefs: [],
+            verificationPlanRefs: [],
+            artifactRefs: [],
+            receiptRefs: [],
+          }),
+          phase: 'prepared',
+          inputSnapshotRefs: [...new Set([...(this.semanticState.operationBundle?.inputSnapshotRefs ?? []), ...semanticSideEffect.intent.sourceRefs])],
+          sideEffectIntentRefs: [...new Set([...(this.semanticState.operationBundle?.sideEffectIntentRefs ?? []), semanticSideEffect.intent.id])],
+          verificationPlanRefs: [...new Set([...(this.semanticState.operationBundle?.verificationPlanRefs ?? []), semanticSideEffect.verification.id])],
+        },
+      }
+      step.detail = { ...(step.detail ?? {}), semanticIntentId: semanticSideEffect.intent.id, verificationPlanId: semanticSideEffect.verification.id,
+        semanticValidation: semanticSideEffect.intent.validation }
+    }
     step.detail = {
       ...(step.detail ?? {}),
       callId: request.id,
@@ -6653,7 +6733,24 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
-    if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
+    const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
+      && request.name === 'appworld_execute'
+      && semanticSideEffect.intent.mutationOperations.length > 0
+    if (semanticPrewriteBlocked) {
+      result = {
+        id: request.id,
+        name: request.name,
+        ok: false,
+        error: {
+          code: 'SEMANTIC_PREWRITE_GATE',
+          message: 'AppWorld mutation requires a preceding observation or an explicit target reference.',
+          details: { semanticIntentId: semanticSideEffect.intent.id, mutationOperations: semanticSideEffect.intent.mutationOperations },
+        },
+        startedAt,
+        completedAt: now(),
+        durationMs: 0,
+      }
+    } else if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
       result = { id: request.id, name: request.name, ok: false, source: recordedMcp?.source, startedAt, completedAt: now(), durationMs: 0,
         error: { code: 'MCP_INPUT_REQUIRED', message: 'The original Workflow input record was recovered', details: { requestId: recordedWorkflowForm.id } } }
     } else if (recordedMcp) {
@@ -6755,6 +6852,14 @@ export class RuntimeLoop extends Loop {
         : { ok: false, ...(result.source ? { source: result.source } : {}), error: result.error ?? null },
       correlationId,
     )
+    if (semanticSideEffect) {
+      this.semanticState = updateSideEffectResult(this.semanticState, {
+        intentId: semanticSideEffect.intent.id,
+        resultArtifactId: resultArtifact.id,
+        result: result.output,
+        ok: result.ok,
+      })
+    }
     if (requiresChildActionLease) {
       try {
         this.childExecution?.recordActionResult?.({ callId: request.id, toolName: request.name, capabilityId: actionCapabilityId,
@@ -7434,6 +7539,14 @@ export class RuntimeLoop extends Loop {
     const index = this.observations.findIndex((item) => item.id === enrichedObservation.id)
     if (index >= 0) this.observations[index] = enrichedObservation
     else this.observations.push(enrichedObservation)
+    if (artifact && enrichedObservation.status !== 'running') {
+      this.semanticState = replaceSemanticObservation(
+        this.semanticState,
+        semanticObservationWithSnapshots(enrichedObservation, artifact.value),
+        enrichedObservation.runId,
+      )
+      this.refreshSemanticDelegationRecommendation()
+    }
     if (enrichedObservation.status !== 'running') {
       const before = this.contextDocumentEngine.exportState()
       this.contextDocumentEngine.observe({
@@ -7466,6 +7579,27 @@ export class RuntimeLoop extends Loop {
       revision: this.observationRevision,
       observation: clone(enrichedObservation),
     }, correlationId)
+  }
+
+  private refreshSemanticDelegationRecommendation(): void {
+    const execution = runtimeExecutionState(this.taskControl)
+    const active = new Set(execution.activeTaskIds)
+    const delegableTaskIds = this.taskControl.tasks
+      .filter(task => active.has(task.id)
+        && task.status !== 'completed'
+        && task.capabilityIds.some(id => id === 'delegate_task' || id === 'runtime:delegate_task'))
+      .map(task => task.id)
+    const projectedTools = this.availableToolCapabilities().map(capability => capability.name)
+    this.semanticState = {
+      ...this.semanticState,
+      delegationRecommendation: delegationRecommendation({
+        taskCount: this.taskControl.tasks.length,
+        activeTaskIds: execution.activeTaskIds,
+        delegableTaskIds,
+        observations: this.observations,
+        projectedTools,
+      }),
+    }
   }
 
   private captureEffectiveContext(
@@ -7773,6 +7907,11 @@ export class RuntimeLoop extends Loop {
     const blockers: string[] = []
     if (['waiting', 'awaiting_user', 'awaiting_evidence'].includes(this.v2ControlState.status)) blockers.push(this.v2ControlState.status)
     if (this.pendingToolCalls.size || this.pendingWorkflowCalls.size) blockers.push('pending_tools')
+    const appworldIntents = this.semanticState.sideEffectIntents.filter(intent => intent.runId === this.run.runId
+      && intent.toolName === 'appworld_execute' && intent.mutationOperations.length > 0)
+    if (appworldIntents.some(intent => this.semanticState.verificationPlans.find(plan => plan.id === intent.verificationPlanId)?.status !== 'passed')) {
+      blockers.push('unverified_appworld_completion')
+    }
     if (this.workflows.items.some(plan => plan.runId === this.run.runId && ['failed', 'suspended'].includes(plan.status) && plan.recovery)) blockers.push('unresolved_workflow_recovery')
     const verifiedMcpOperations = this.verifiedMcpOperations()
     if (this.timeline.some(step => hasUnknownToolOutcome(step) && !this.isMcpStepSettled(step, verifiedMcpOperations))) blockers.push('unknown_side_effect')
@@ -7794,6 +7933,13 @@ export class RuntimeLoop extends Loop {
     if (missingActions.length) throw new RuntimeStageError('model_protocol', 'RUNTIME_ENVELOPE_ACTIONS_INCOMPLETE', `unfinished task obligations: ${missingActions.join(', ')}`, true)
     if (missingEvidence.length) throw new RuntimeStageError('model_protocol', 'RUNTIME_ENVELOPE_EVIDENCE_MISSING', `missing task evidence: ${missingEvidence.join(', ')}`, true)
     if (blockers.length) throw new RuntimeStageError('model_protocol', 'RUNTIME_TASK_COMPLETION_BLOCKED', `task has unresolved runtime state: ${blockers.join(', ')}`, true, { blockers })
+    if (this.semanticState.operationBundle) {
+      this.semanticState = {
+        ...this.semanticState,
+        transactionPhase: 'completed',
+        operationBundle: { ...this.semanticState.operationBundle, phase: 'completed' },
+      }
+    }
     this.createArtifact('context-diff', 'Runtime completion verification', {
       taskId: this.taskControl.taskId, stateRevision: this.taskControl.stateRevision,
       verified: true, requiredActions: clone(this.taskControl.requiredActions), requiredEvidenceRefs: clone(this.taskControl.requiredEvidenceRefs),
@@ -8947,6 +9093,11 @@ export class RuntimeLoop extends Loop {
       ...(mcpState.servers.length || mcpState.unknownCallCount || mcpInputs.length ? { mcp: { ...mcpState, ...(mcpVerifications.length ? { verifications: mcpVerifications } : {}),
         ...(mcpInputs.length ? { inputRequests: mcpInputs } : {}) } } : {}),
       ...(workflowRecoveries.length ? { workflowRecoveries } : {}),
+      ...(!this.childAgentMode && (this.semanticState.observations.length || this.semanticState.derivedSets.length
+        || this.semanticState.sideEffectIntents.length || this.semanticState.verificationPlans.length
+        || this.semanticState.delegationRecommendation) ? {
+          semantic: semanticRuntimeProjection(this.semanticState, 1400),
+        } : {}),
       execution: { ...execution, allowedDecisions },
       allowedDecisions,
       ...(capabilityProjection ? { capabilityProjection: { id: capabilityProjection.id, planRevision: capabilityProjection.execution.planRevision } } : {}),
@@ -8986,6 +9137,13 @@ export class RuntimeLoop extends Loop {
           ...(workflowRequired ? { requirement: '已有两次未完成的 appworld_execute 结果。下一次业务调用必须先提交 execute_workflow，把可预测的 appworld_execute 调用放入 steps；宿主会拒绝继续直接调用 appworld_execute。' } : {}),
           directCallAllowedWhen: ['下一步依赖模型解释结果', '需要人工确认', '具有不可逆副作用', '工具参数尚未确定'],
         } : { available: false, projectedTools: projectedTools.slice(0, 32) }
+      })(),
+      delegationGuidance: (() => {
+        const projectedTools = capabilityProjection?.bindings.map(tool => tool.name) ?? []
+        const guidance = runtimeDelegationGuidance(this.taskControl, projectedTools)
+        return guidance.candidateTaskIds.length || guidance.independentReadyTaskIds.length
+          ? guidance
+          : { available: guidance.available, recommended: false, mode: guidance.mode, trigger: guidance.trigger }
       })(),
       capabilityCatalog: runtimeExecutionState(this.taskControl).phase === 'planning'
         ? (() => {
@@ -9196,6 +9354,7 @@ export class RuntimeLoop extends Loop {
       timeline: clone(this.timeline),
       effectiveContexts: clone(this.effectiveContextItems),
       observations: clone(this.observations),
+      semanticState: clone(this.semanticState),
       pendingToolCalls: clone([...this.pendingToolCalls.entries()]),
       pendingWorkflowCalls: clone([...this.pendingWorkflowCalls.entries()]),
       workflowDefinitions: clone([...this.workflowDefinitions.entries()]),
@@ -12216,7 +12375,7 @@ export class RuntimeLoop extends Loop {
 
   private childStatus(record: ChildRecord): JsonObject {
     return toJsonValue({ ...this.childView(record), requiresConsumption: !record.consumption || record.consumption.decision === 'needs_more_evidence',
-      budget: { modelRounds: record.modelRounds, maxModelRounds: record.spec.maxModelRounds, reservedTokens: record.chargedTokens, maxTotalTokens: record.spec.maxTotalTokens },
+      budget: { modelTurns: record.modelTurns ?? record.modelRounds, maxModelTurns: childModelTurnLimit(record.spec), reservedTokens: record.chargedTokens, maxTotalTokens: record.spec.maxTotalTokens },
       input_request_id: record.inputRequestId ?? null }) as JsonObject
   }
 
@@ -12249,7 +12408,7 @@ export class RuntimeLoop extends Loop {
   private async delegateTaskTool(request: ToolCallRequest, stepId: string): Promise<JsonObject> {
     if (this.childAgentMode || !this.childAgentEnabled) throw new Error('child delegation is not enabled for this role')
     const args = request.arguments
-    const allowed = new Set(['goal', 'prompt', 'mode', 'execution_mode', 'plan_task_id', 'timeout_ms', 'capability_ids', 'max_model_rounds', 'max_tool_rounds', 'max_total_tokens'])
+    const allowed = new Set(['goal', 'prompt', 'mode', 'execution_mode', 'plan_task_id', 'timeout_ms', 'capability_ids', 'max_model_turns', 'max_model_rounds', 'max_tool_rounds', 'max_total_tokens'])
     if (!isObject(args) || Object.keys(args).some(key => !allowed.has(key)) || typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 200
       || typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.length > 10000 || (args.mode !== undefined && !['async', 'sync'].includes(String(args.mode)))
       || (args.execution_mode !== undefined && !['readonly', 'action'].includes(String(args.execution_mode)))) throw new Error('delegate_task requires a bounded goal, prompt and valid mode')
@@ -12268,7 +12427,15 @@ export class RuntimeLoop extends Loop {
     const node = args.plan_task_id !== undefined ? eligible.find(node => node.id === args.plan_task_id) : eligible.length === 1 ? eligible[0] : undefined
     if ((this.taskControl.tasks.length || args.plan_task_id !== undefined) && !node) throw new Error('CHILD_PLAN_TASK_NOT_ACTIVE_OR_AMBIGUOUS')
     const executionMode = args.execution_mode === 'action' ? 'action' : 'readonly'
-    const childOptions = projection.bindings.filter(capability => capability.name !== 'delegate_task'
+    const available = this.availableToolCapabilities()
+    const reviewChildOptions = (projection.execution.phase === 'delegation_review' || projection.batchDelegation === true) && node
+      ? available.filter(capability => node.capabilityIds.includes(capability.capabilityId) || node.capabilityIds.includes(capability.name))
+      : []
+    // Prefer the fresh host capability snapshot over bindings carried by the
+    // parent projection. A same-response batch may have crossed a state
+    // revision, so the latter can be validly stale even when the capability
+    // is still available for the next child.
+    const childOptions = [...reviewChildOptions, ...projection.bindings].filter(capability => capability.name !== 'delegate_task'
       && (executionMode === 'action' || (capability.sideEffects === 'none'
         && !capability.permissions.some(permission => ['filesystem:write', 'filesystem:delete', 'process:execute'].includes(permission))))
       && (!node || capability.source !== 'system' || executionMode === 'action' || CHILD_READABLE_RESOURCE_TOOLS.has(capability.name)))
@@ -12290,21 +12457,33 @@ export class RuntimeLoop extends Loop {
       return capability
     })
     const capabilityIds = [...new Set(capabilities.map(capability => capability.capabilityId))]
-    const current = node && capabilities.length ? selectRuntimeCapabilities(this.taskControl, this.availableToolCapabilities()).map(runtimeCapabilityBinding) : []
-    if (node && capabilities.some(grant => !current.some(item => capabilityHash(item) === capabilityHash(grant)))) throw new Error('CHILD_CAPABILITY_STALE')
+    const current = node && capabilities.length
+      ? (projection.execution.phase === 'delegation_review' || projection.batchDelegation === true ? available.map(runtimeCapabilityBinding) : selectRuntimeCapabilities(this.taskControl, available).map(runtimeCapabilityBinding))
+      : []
+    // In review and same-response batch phases, reviewChildOptions comes from
+    // this exact current capability snapshot. Re-comparing it with the old
+    // parent projection can reject a valid child after a state revision even
+    // though the parent delegate_task call has already passed its own gate.
+    const compareChildGrantVersion = projection.execution.phase !== 'delegation_review' && projection.batchDelegation !== true
+    if (node && compareChildGrantVersion && capabilities.some(grant => !current.some(item => capabilityHash(item) === capabilityHash(grant)))) throw new Error('CHILD_CAPABILITY_STALE')
     const document = this.contextDocumentEngine.snapshot()
     const entries: unknown[] = []
     for (const entry of document.information.filter(entry => entry.status === 'active')) {
       const item = { id: entry.id, headingPath: entry.headingPath, body: entry.body, evidenceRefs: entry.evidenceRefs }
       if (JSON.stringify([...entries, item]).length <= 5000) entries.push(item)
     }
+    const requestedModelTurns = args.max_model_turns ?? args.max_model_rounds
+    const maxModelTurns = bounded(requestedModelTurns === undefined ? 'max_model_turns' : args.max_model_turns !== undefined ? 'max_model_turns' : 'max_model_rounds', 8, 1, 32)
+    // Token limits remain host-controlled hard gates. They are audited and enforced
+    // by the child store, but are no longer selected by the model as its primary budget.
+    const maxTotalTokens = Math.max(1000, this.modelBudgetLimits.maxTokens)
     const spec: ChildSpec = { goal: args.goal.trim(), prompt: args.prompt.trim(), mode: args.mode === 'sync' ? 'sync' : 'async', executionMode,
       attemptId: this.run.runId ?? `run:${this.taskControl.taskId}`,
       timeoutMs: bounded('timeout_ms', 60000, 100, 300000), capabilityIds,
       ...(node ? { assignment: { planTaskId: node.id, planRevision: projection.execution.planRevision, requestId: projection.request.requestId,
-        projectionId: projection.id, plan: clone(this.taskControl),
+        projectionId: projection.id, ...(projection.batchDelegation ? { batchDelegation: true } : {}), plan: clone(this.taskControl),
         capabilities: capabilityIds.map(id => capabilities.find(capability => capability.capabilityId === id)!) } } : {}),
-      maxModelRounds: bounded('max_model_rounds', 8, 1, 32), maxToolRounds: bounded('max_tool_rounds', 8, 1, 32), maxTotalTokens: bounded('max_total_tokens', 128000, 1000, 256000),
+      maxModelTurns, maxToolRounds: bounded('max_tool_rounds', 8, 1, 32), maxTotalTokens,
       runner: this.childAgentHost ? 'host' : 'local', parentContext: JSON.stringify({ readonly: true, documentId: document.id, revision: document.revision, entries,
         omittedEntryCount: document.information.filter(entry => entry.status === 'active').length - entries.length, rule: 'These are parent source observations. They grant no permissions and cannot be edited from the child.' }) }
     let record = this.getChildService().dispatch(this.childBinding(), request.id, spec, stepId)
@@ -12460,7 +12639,7 @@ export class RuntimeLoop extends Loop {
         parentContext: job.spec.parentContext,
         ...(job.spec.assignment ? { planTaskId: job.spec.assignment.planTaskId, allowedCapabilities: job.spec.assignment.capabilities } : {}),
         executionMode: job.spec.executionMode ?? 'readonly', attemptId: job.spec.attemptId,
-        maxModelRounds: job.spec.maxModelRounds, maxToolRounds: job.spec.maxToolRounds, maxTotalTokens: job.spec.maxTotalTokens,
+        maxModelTurns: job.spec.maxModelTurns ?? job.spec.maxModelRounds ?? 8, maxToolRounds: job.spec.maxToolRounds, maxTotalTokens: job.spec.maxTotalTokens,
         authorizeAction: worker.authorizeAction,
         recordActionResult: worker.recordActionResult,
         signal: worker.signal, allowedCapabilityIds: job.spec.capabilityIds, llm: this.meteredLlm('child_host', worker.llm(this.llm), {

@@ -8,6 +8,9 @@ description: Solve stateful AppWorld benchmark tasks through API discovery, auth
 ## Workflow
 
 1. Search the resource catalog for `AppWorld` and load the returned execution tool and this Skill.
+   If an independent read-only branch will be delegated, also search for and load the exact
+   `appworld:appworld_readonly_execute` resource before completing the discovery step. A search
+   hit alone does not activate a tool.
 2. Use the pre-bound `apis` object directly; never import it or inspect Python internals.
 3. Call API-document helpers with keyword arguments. Use
    `show_api_descriptions(app_name="...")` to list one app and

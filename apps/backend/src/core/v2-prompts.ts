@@ -78,6 +78,10 @@ export function renderV2Prompt(role: V2PromptRole, data: Record<string, unknown>
     /^<!-- capybara:plan-settled -->\r?\n([\s\S]*?)^<!-- \/capybara:plan-settled -->\r?\n(?:\r?\n)?/m,
     (_match, text: string) => options.showSettledPlan ? `${text}\n` : '',
   ) : role === 'context-organizer' ? standardOrganizer : promptAssets[role].content
+  // Do not spend context-window budget on a disabled optional projection. The
+  // placeholder is kept in the reviewed template for the enabled root view,
+  // but child and direct views without delegation should omit its line.
+  .replace(/\r?\n\{\{\s*delegation_guidance\s*\}\}\r?\n/g, options.showDelegation ? '\n{{ delegation_guidance }}\n' : '\n')
   return content.replace(/\{\{\s*(\w+)\s*\}\}/g, (_match, key: string) => {
     if (!Object.hasOwn(data, key)) throw new Error(`V2_PROMPT_INPUT_MISSING: ${role}.${key}`)
     return JSON.stringify(data[key])
@@ -109,6 +113,7 @@ export interface RuntimePromptState {
   runtimeState?: unknown
   capabilityCatalog?: unknown
   workflowGuidance?: unknown
+  delegationGuidance?: unknown
   child?: boolean
   showMcpForm?: boolean
   showMcpRecovery?: boolean
@@ -132,6 +137,10 @@ export function buildV2RuntimePrompt(state: RuntimePromptState): string {
   const showFileQuotes = (state.showContextReferences === true || state.showNativeFileQuotes === true)
     && (state.allowedDecisions?.includes('finish') ?? true)
   const tasks = state.taskControl?.tasks ?? []
+  const delegationGuidance = state.delegationGuidance as { available?: boolean; candidateTaskIds?: unknown[]; independentReadyTaskIds?: unknown[] } | undefined
+  const renderedDelegationGuidance = state.showDelegation && Boolean(delegationGuidance?.available || delegationGuidance?.candidateTaskIds?.length || delegationGuidance?.independentReadyTaskIds?.length)
+    ? state.delegationGuidance
+    : { available: false }
   const runtime = renderV2Prompt('runtime', {
     request_binding: state.binding,
     output_schema: nativeControlEnvelopeSchema(state.allowedDecisions, state.hasCompletedActions, showFileQuotes, state.showPlannedDiffs,
@@ -140,6 +149,7 @@ export function buildV2RuntimePrompt(state: RuntimePromptState): string {
     runtime_state: state.runtimeState ?? state.taskControl,
     capability_catalog: state.capabilityCatalog ?? [],
     workflow_guidance: state.workflowGuidance ?? { available: false },
+    delegation_guidance: state.showDelegation ? renderedDelegationGuidance : '',
     project_context_projection: '本请求的 project_context 数据区，包含投影绑定。',
     session_context_projection: '本请求的 session_context 数据区，包含投影绑定。',
     recent_messages_and_observations: '本请求独立消息通道中的近期消息与真实工具结果。',

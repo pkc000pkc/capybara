@@ -1004,6 +1004,8 @@ export interface RuntimeCapabilityProjection {
   request: RuntimeRequestBinding
   execution: RuntimeExecutionState
   bindings: RuntimeCapabilityBinding[]
+  /** Only set for later delegate_task calls from the same model response. */
+  batchDelegation?: boolean
 }
 
 export interface RuntimeCapabilityAuthorization {
@@ -1276,10 +1278,133 @@ export interface RuntimeEffectiveContextsState {
 export interface RuntimeEntitySnapshot {
   entityType: string
   entityId: string
+  canonicalId?: string
+  aliases?: string[]
   fields: JsonObject
   sourceArtifactId: string
+  relationRefs?: string[]
   capturedAt: string
   hash: string
+  confidence?: 'high' | 'medium' | 'low'
+  status?: 'verified' | 'candidate' | 'ambiguous'
+}
+
+export interface RuntimeSemanticObservation {
+  id: string
+  observationId: string
+  toolName: string
+  artifactId: string
+  capturedAt: string
+  valueKind: 'json' | 'text' | 'table' | 'command'
+  status: 'observed' | 'normalized' | 'invalid'
+  sourceHash: string
+  entitySnapshots: RuntimeEntitySnapshot[]
+  collectionCount: number
+}
+
+export interface RuntimeDerivedSetMember {
+  entityId: string
+  fields: JsonObject
+  sourceRefs: string[]
+}
+
+export interface RuntimeDerivedSet {
+  id: string
+  name: string
+  sourceRefs: string[]
+  predicate: string
+  members: RuntimeDerivedSetMember[]
+  excludedMembers?: Array<{ entityId: string; reason: string; sourceRefs: string[] }>
+  hash: string
+  status: 'complete' | 'partial' | 'ambiguous'
+}
+
+export interface RuntimeSideEffectIntent {
+  id: string
+  runId: string
+  stepId: string
+  callId: string
+  toolName: string
+  argumentHash: string
+  sourceRefs: string[]
+  targetEntityIds: string[]
+  mutationOperations: string[]
+  reversibility: 'reversible' | 'compensatable' | 'irreversible'
+  validation: 'pending' | 'sufficient' | 'insufficient_evidence' | 'rejected'
+  verificationPlanId: string
+  createdAt: string
+  appliedAt?: string
+  resultArtifactId?: string
+  appworldActionLedger?: RuntimeAppWorldActionLedger
+}
+
+export interface RuntimeAppWorldActionLedger {
+  taskId: string
+  codeHash: string
+  readOperations: string[]
+  mutationOperations: string[]
+  targetRefs: string[]
+  mutationCount: number
+  beforeSnapshotRef?: string
+  afterSnapshotRef?: string
+  completionProbe: {
+    completed: boolean
+    checkedAt: string
+  }
+}
+
+export interface RuntimeVerificationAssertion {
+  id: string
+  sourceRef: string
+  expression: string
+  expected?: JsonValue
+  severity: 'required' | 'informational'
+  status: 'pending' | 'passed' | 'failed'
+  detail?: string
+}
+
+export interface RuntimeVerificationPlan {
+  id: string
+  taskId: string
+  runId: string
+  toolName: string
+  readbackRefs: string[]
+  assertions: RuntimeVerificationAssertion[]
+  status: 'pending' | 'passed' | 'failed' | 'not_applicable'
+  createdAt: string
+  receiptId?: string
+}
+
+export interface RuntimeDelegationRecommendation {
+  required: boolean
+  candidateTaskIds: string[]
+  reason: string
+  estimatedToolRounds: number
+  allowedParallelism: number
+}
+
+export interface RuntimeOperationBundle {
+  id: string
+  taskId: string
+  runId: string
+  phase: 'observed' | 'derived' | 'prepared' | 'applied' | 'verifying' | 'verified' | 'completed' | 'needs_reconcile'
+  inputSnapshotRefs: string[]
+  derivedSetRefs: string[]
+  sideEffectIntentRefs: string[]
+  verificationPlanRefs: string[]
+  artifactRefs: string[]
+  receiptRefs: string[]
+}
+
+export interface RuntimeSemanticState {
+  revision: number
+  observations: RuntimeSemanticObservation[]
+  derivedSets: RuntimeDerivedSet[]
+  sideEffectIntents: RuntimeSideEffectIntent[]
+  verificationPlans: RuntimeVerificationPlan[]
+  operationBundle?: RuntimeOperationBundle
+  delegationRecommendation?: RuntimeDelegationRecommendation
+  transactionPhase: 'observed' | 'derived' | 'prepared' | 'applied' | 'verifying' | 'verified' | 'completed' | 'needs_reconcile'
 }
 
 export interface RuntimeObservation {
@@ -1634,6 +1759,8 @@ export interface RuntimeSnapshot {
   processes?: RuntimeProcessesState
   effectiveContexts: RuntimeEffectiveContextsState
   observations: RuntimeObservationsState
+  /** Deterministic semantic index built from retained tool artifacts. */
+  semanticState?: RuntimeSemanticState
   checkpoints: RuntimeCheckpointsState
   breakpoints: RuntimeBreakpointsState
   workflows: RuntimeWorkflowsState

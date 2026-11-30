@@ -6,6 +6,7 @@ import type {
   RuntimeArtifactMeta,
   RuntimeEffectiveContextRevision,
   RuntimeObservation,
+  RuntimeSemanticState,
   RuntimeSnapshot,
   RuntimeContextScopesState,
   RuntimeV2ControlState,
@@ -112,6 +113,7 @@ export interface RuntimeCheckpoint {
   timeline: TimelineStep[]
   effectiveContexts: RuntimeEffectiveContextRevision[]
   observations: RuntimeObservation[]
+  semanticState?: RuntimeSemanticState
   pendingToolCalls: Array<[string, ToolCallRequest]>
   pendingWorkflowCalls?: Array<[string, ToolCallRequest]>
   workflowDefinitions?: Array<[string, GeneratedWorkflowDefinition]>
@@ -186,6 +188,7 @@ export interface RuntimeLoopState {
   contextControl?: RuntimeV2ControlState
   taskControl?: RuntimeTaskControl
   contextScopes?: RuntimeContextScopesState
+  semanticState?: RuntimeSemanticState
   contextTrainingSamples?: ContextTrainingSample[]
   children?: import('#protocol/runtime-protocol').RuntimeChildrenState
   processes?: import('#protocol/runtime-protocol').RuntimeProcessesState

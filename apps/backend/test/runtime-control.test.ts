@@ -9,6 +9,7 @@ import { parseModelOutput, renderFileQuotes } from '#core/runtime-loop-utils'
 import { buildV2RuntimePrompt, renderV2Prompt, v2PromptManifest, V2_CONSTITUTION_PROMPT } from '#core/v2-prompts'
 import { ContextDocumentEngine } from '#core/context-document-engine'
 import type { ControlEnvelopeV2, RuntimePlanTask } from '#protocol/runtime-protocol'
+import { runtimeDelegationGuidance } from '#core/runtime-capability-projection'
 
 export function envelope(overrides: Partial<ControlEnvelopeV2> = {}): ControlEnvelopeV2 {
   return {
@@ -352,7 +353,9 @@ test('packaged prompt assets match the reviewed sources and are bound by content
 test('runtime loads its own role and safely serializes data without a second template pass', () => {
   const state = { documentRevision: 1, projectionProfile: 'test', pendingCandidateCount: 0, binding: envelope().binding,
     allowedDecisions: ['continue', 'tool_call', 'wait'] as const, runtimeState: { injected: '{{ output_schema }}' },
-    workflowGuidance: { available: true, projectedTools: ['load_resources', 'execute_workflow'], trigger: 'workflow trigger test' }, showDelegation: true }
+    workflowGuidance: { available: true, projectedTools: ['load_resources', 'execute_workflow'], trigger: 'workflow trigger test' },
+    delegationGuidance: { available: true, recommended: true, mode: 'readonly', trigger: 'delegation trigger test', candidateTaskIds: ['read-a'], independentReadyTaskIds: ['read-a'], reason: 'delegation recommended test' },
+    showDelegation: true }
   const prompt = buildV2RuntimePrompt(state)
   assert.ok(prompt.includes('"injected":"{{ output_schema }}"'))
   assert.ok(prompt.includes('"envelopeVersion":{"const":2}'))
@@ -363,6 +366,7 @@ test('runtime loads its own role and safely serializes data without a second tem
   assert.ok(!prompt.includes('# Capybara Reflection Prompt'))
   assert.match(prompt, /runtime:search_resources/)
   assert.match(prompt, /workflow trigger test/)
+  assert.match(prompt, /delegation trigger test/)
   const requiredWorkflowPrompt = buildV2RuntimePrompt({ ...state,
     workflowGuidance: { available: true, required: true, projectedTools: ['appworld_execute', 'execute_workflow'], trigger: 'workflow trigger test', requirement: 'workflow required test' },
   })
@@ -370,6 +374,35 @@ test('runtime loads its own role and safely serializes data without a second tem
   assert.doesNotMatch(prompt, /local_evidence/)
   assert.match(buildV2RuntimePrompt({ ...state, showChildReview: true }), /local_evidence/)
   assert.throws(() => renderV2Prompt('runtime', {}), /INPUT_MISSING/)
+})
+
+test('delegation guidance recommends only active plan nodes that explicitly grant delegation', () => {
+  const task = {
+    taskId: 'root', stateRevision: 1, planRevision: 1, goal: 'two independent reads', requiredActions: [], requiredEvidenceRefs: [], uncertainties: [],
+    tasks: [
+      { id: 'read-a', title: '读取 A', owner: 'parent', phase: 'investigation', dependsOn: [], capabilityIds: ['delegate_task'], completionConditions: ['完成'], requiredActions: [], evidenceRefs: [], status: 'pending' },
+      { id: 'read-b', title: '读取 B', owner: 'parent', phase: 'investigation', dependsOn: [], capabilityIds: ['search_resources'], completionConditions: ['完成'], requiredActions: [], evidenceRefs: [], status: 'pending' },
+    ],
+  } as const
+  const guidance = runtimeDelegationGuidance(task as any, ['delegate_task', 'appworld_readonly_execute'])
+  assert.equal(guidance.available, true)
+  assert.equal(guidance.recommended, true)
+  assert.deepEqual(guidance.candidateTaskIds, ['read-a'])
+  assert.deepEqual(guidance.independentReadyTaskIds, ['read-a', 'read-b'])
+
+  const noGrant = runtimeDelegationGuidance({ ...task, tasks: task.tasks.map(node => ({ ...node, capabilityIds: ['search_resources'] as const })) } as any, ['delegate_task'])
+  assert.equal(noGrant.recommended, false)
+  assert.match(noGrant.reason, /尚未声明委派能力|独立委派节点/)
+
+  const planAmendmentPrompt = buildV2RuntimePrompt({ ...envelope(), documentRevision: 1, projectionProfile: 'test', pendingCandidateCount: 0,
+    allowedDecisions: ['continue', 'propose_plan', 'tool_call'] as const, showDelegation: true,
+    delegationGuidance: noGrant })
+  assert.match(planAmendmentPrompt, /当前有多个无依赖活动节点/)
+
+  const directPrompt = buildV2RuntimePrompt({ ...envelope(), documentRevision: 1, projectionProfile: 'test', pendingCandidateCount: 0,
+    allowedDecisions: ['continue', 'tool_call'] as const, showDelegation: true,
+    delegationGuidance: { available: true, recommended: false, mode: 'readonly', trigger: '独立只读分支触发', candidateTaskIds: [], independentReadyTaskIds: [], reason: '尚未建立计划节点。' } })
+  assert.match(directPrompt, /独立只读分支触发/)
 })
 
 test('knowledge projection excludes instruction and message sections while preserving deterministic bindings', () => {

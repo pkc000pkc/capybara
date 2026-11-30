@@ -40,6 +40,28 @@
           "completed": {
             "type": "boolean"
           },
+          "actionLedger": {
+            "type": "object",
+            "properties": {
+              "taskId": { "type": "string" },
+              "codeHash": { "type": "string" },
+              "readOperations": { "type": "array", "items": { "type": "string" } },
+              "mutationOperations": { "type": "array", "items": { "type": "string" } },
+              "targetRefs": { "type": "array", "items": { "type": "string" } },
+              "mutationCount": { "type": "integer", "minimum": 0 },
+              "completionProbe": {
+                "type": "object",
+                "properties": {
+                  "completed": { "type": "boolean" },
+                  "checkedAt": { "type": "string" }
+                },
+                "required": ["completed", "checkedAt"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["taskId", "codeHash", "readOperations", "mutationOperations", "targetRefs", "mutationCount", "completionProbe"],
+            "additionalProperties": false
+          },
           "responseEnvelope": {
             "type": "string",
             "description": "Exact response protocol reminder placed after every AppWorld result."
@@ -114,6 +136,28 @@
           },
           "completed": {
             "type": "boolean"
+          },
+          "actionLedger": {
+            "type": "object",
+            "properties": {
+              "taskId": { "type": "string" },
+              "codeHash": { "type": "string" },
+              "readOperations": { "type": "array", "items": { "type": "string" } },
+              "mutationOperations": { "type": "array", "items": { "type": "string" } },
+              "targetRefs": { "type": "array", "items": { "type": "string" } },
+              "mutationCount": { "type": "integer", "minimum": 0 },
+              "completionProbe": {
+                "type": "object",
+                "properties": {
+                  "completed": { "type": "boolean" },
+                  "checkedAt": { "type": "string" }
+                },
+                "required": ["completed", "checkedAt"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["taskId", "codeHash", "readOperations", "mutationOperations", "targetRefs", "mutationCount", "completionProbe"],
+            "additionalProperties": false
           },
           "responseEnvelope": {
             "type": "string"

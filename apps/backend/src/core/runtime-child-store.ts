@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { capabilityHash, runtimeExecutionState } from '#core/runtime-capability-projection'
+import { capabilityHash, runtimeExecutionState, runtimeExecutionStateForBatchedDelegation } from '#core/runtime-capability-projection'
 import type { RuntimeLoopState } from '#core/runtime-loop-state'
 import type { JsonValue, RuntimeCapabilityBinding, RuntimeChildActionOutcome, RuntimeChildActionReceipt, RuntimeChildAssignment, RuntimeChildSession, RuntimeChildStatus, RuntimeChildTakeover, RuntimeRequestBinding, RuntimeTaskControl } from '#protocol/runtime-protocol'
 
@@ -10,7 +10,14 @@ export type ChildBinding = Pick<RuntimeRequestBinding, 'sessionId' | 'taskId' | 
 export interface ChildSpec {
   goal: string; prompt: string; mode: 'async' | 'sync'; timeoutMs: number
   executionMode?: 'readonly' | 'action'; attemptId?: string
-  capabilityIds: string[]; maxModelRounds: number; maxToolRounds: number; maxTotalTokens: number
+  capabilityIds: string[]
+  /** Primary child execution limit. */
+  maxModelTurns?: number
+  /** @deprecated Accepted for persisted and wire compatibility. */
+  maxModelRounds?: number
+  maxToolRounds: number
+  /** Host-controlled hard token gate and audit counter. */
+  maxTotalTokens: number
   parentContext: string; runner: 'local' | 'host'
   assignment?: {
     planTaskId: string
@@ -19,19 +26,24 @@ export interface ChildSpec {
     projectionId: string
     capabilities: RuntimeCapabilityBinding[]
     plan: RuntimeTaskControl
+    batchDelegation?: boolean
   }
 }
 export interface ChildRecord extends RuntimeChildSession {
   parentTaskId: string; parentRunId: string; childSessionId: string; revision: number; deadlineAt: string
   parentStepId?: string
   callId: string; spec: ChildSpec; owner?: { id: string; pid: number }; checkpoint?: never
-  modelRounds: number; chargedTokens: number; output?: JsonValue; evidence?: JsonValue
+  /** Historical field retained for persisted records and older clients. */
+  modelRounds: number
+  modelTurns: number
+  chargedTokens: number; output?: JsonValue; evidence?: JsonValue
   resultHash?: string; packet?: JsonValue; abortRequestedAt?: string
   readCount?: number
   actionReceipts?: RuntimeChildActionReceipt[]
   question?: string; inputRequestId?: string
   takeoverPlan?: RuntimeTaskControl
 }
+const MAX_CHILD_TOKEN_HARD_LIMIT = 8_000_000
 export interface ParentTakeoverAction {
   childId: string
   takeoverId: string
@@ -76,6 +88,13 @@ export function childAssignment(record: ChildRecord): RuntimeChildAssignment | u
 const matches = (record: ChildRecord, binding: ChildBinding) => record.parentSessionId === binding.sessionId && record.parentTaskId === binding.taskId && record.parentRunId === binding.runId
 const sameOwner = (record: ChildRecord, owner: string) => record.owner?.id === owner
 
+export function childModelTurnLimit(spec: Pick<ChildSpec, 'maxModelTurns' | 'maxModelRounds'>): number {
+  const turns = spec.maxModelTurns ?? spec.maxModelRounds
+  if (turns === undefined) return 8
+  if (spec.maxModelTurns !== undefined && spec.maxModelRounds !== undefined && spec.maxModelTurns !== spec.maxModelRounds) throw new Error('CHILD_MODEL_TURN_LIMIT_CONFLICT')
+  return turns
+}
+
 /** Parent-owned job journal. Model content never signs lifecycle, identities, receipts or leases. */
 export class RuntimeChildStore {
   private readonly db: DatabaseSync
@@ -119,16 +138,17 @@ export class RuntimeChildStore {
   reserve(binding: ChildBinding, callId: string, spec: ChildSpec, parentStepId?: string): { record: ChildRecord; created: boolean } {
     const executionMode = spec.executionMode ?? 'readonly'
     const attemptId = spec.attemptId ?? binding.runId
+    const maxModelTurns = childModelTurnLimit(spec)
     if ([binding.sessionId, binding.taskId, binding.runId, callId, attemptId].some(value => !value || value.length > 512)
       || !spec.goal.trim() || spec.goal.length > 200 || !spec.prompt.trim() || spec.prompt.length > 10000 || spec.parentContext.length > 8000
       || !['async', 'sync'].includes(spec.mode) || !['readonly', 'action'].includes(executionMode) || !['local', 'host'].includes(spec.runner)
       || spec.capabilityIds.length > 64 || new Set(spec.capabilityIds).size !== spec.capabilityIds.length || spec.capabilityIds.some(id => !id || id.length > 512)
-      || [[spec.timeoutMs, 100, 300000], [spec.maxModelRounds, 1, 32], [spec.maxToolRounds, 1, 32], [spec.maxTotalTokens, 1000, 256000]].some(([value, min, max]) => !Number.isSafeInteger(value) || value! < min! || value! > max!)) throw new Error('CHILD_SPEC_INVALID')
+      || [[spec.timeoutMs, 100, 300000], [maxModelTurns, 1, 32], [spec.maxToolRounds, 1, 32], [spec.maxTotalTokens, 1000, MAX_CHILD_TOKEN_HARD_LIMIT]].some(([value, min, max]) => !Number.isSafeInteger(value) || value! < min! || value! > max!)) throw new Error('CHILD_SPEC_INVALID')
     const assigned = spec.assignment
     if (assigned && (!assigned.planTaskId.trim() || assigned.planTaskId === binding.taskId || assigned.planTaskId.length > 512
       || !assigned.requestId.trim() || assigned.requestId.length > 512 || !/^[a-f0-9]{64}$/.test(assigned.projectionId)
       || !Number.isSafeInteger(assigned.planRevision) || assigned.planRevision < 1 || assigned.plan.taskId !== binding.taskId
-      || assigned.plan.planRevision !== assigned.planRevision || !runtimeExecutionState(assigned.plan).activeTaskIds.includes(assigned.planTaskId)
+      || assigned.plan.planRevision !== assigned.planRevision || !(assigned.batchDelegation ? runtimeExecutionStateForBatchedDelegation(assigned.plan) : runtimeExecutionState(assigned.plan)).activeTaskIds.includes(assigned.planTaskId)
       || capabilityHash(assigned.capabilities.map(item => item.capabilityId)) !== capabilityHash(spec.capabilityIds))) throw new Error('CHILD_PLAN_BINDING_INVALID')
     return this.tx(binding.sessionId, () => {
       const digest = capabilityHash({ binding, callId, spec })
@@ -139,12 +159,12 @@ export class RuntimeChildStore {
       if (previous && childAssignment(previous)?.state !== 'retryable') throw new Error('CHILD_PLAN_TASK_ALREADY_ASSIGNED')
       if (jobs.filter(record => !terminalChild(record.status)).length >= 8) throw new Error('CHILD_CONCURRENCY_LIMIT')
       const id = `child:${randomUUID()}`, timestamp = Date.now()
-      const normalizedSpec = { ...spec, executionMode, attemptId }
+      const normalizedSpec = { ...spec, executionMode, attemptId, maxModelTurns }
       const record: ChildRecord = { id, parentSessionId: binding.sessionId, parentTaskId: binding.taskId, parentRunId: binding.runId,
         ...(parentStepId ? { parentStepId } : {}),
         childSessionId: `${binding.sessionId}:${id}`, waitRef: `child-signal:${randomUUID()}`, callId, sourceInstructionId: callId, goal: spec.goal, spec: structuredClone(normalizedSpec), status: 'queued',
         delegationMode: executionMode, attemptId,
-        startedAt: new Date(timestamp).toISOString(), deadlineAt: new Date(timestamp + spec.timeoutMs).toISOString(), revision: 1, modelRounds: 0, chargedTokens: 0 }
+        startedAt: new Date(timestamp).toISOString(), deadlineAt: new Date(timestamp + spec.timeoutMs).toISOString(), revision: 1, modelRounds: 0, modelTurns: 0, chargedTokens: 0 }
       this.db.prepare('INSERT INTO runtime_child_tasks(id,session_id,run_id,call_id,semantic_hash,state_json) VALUES(?,?,?,?,?,?)').run(id, binding.sessionId, binding.runId, callId, digest, JSON.stringify(record))
       return { record, created: true }
     })
@@ -192,8 +212,10 @@ export class RuntimeChildStore {
     if (!Number.isSafeInteger(tokens) || tokens < 1) throw new Error('CHILD_MODEL_BUDGET_INVALID')
     this.tx(binding.sessionId, () => {
       const record = this.assertOwner(binding, id, owner)
-      if (record.modelRounds >= record.spec.maxModelRounds || record.chargedTokens + tokens > record.spec.maxTotalTokens) throw new Error('CHILD_MODEL_BUDGET_EXHAUSTED')
-      record.modelRounds++; record.chargedTokens += tokens; this.write(record)
+      const usedTurns = record.modelTurns ?? record.modelRounds
+      if (usedTurns >= childModelTurnLimit(record.spec)) throw new Error('CHILD_MODEL_TURN_LIMIT')
+      if (record.chargedTokens + tokens > record.spec.maxTotalTokens) throw new Error('CHILD_MODEL_TOKEN_BUDGET_EXHAUSTED')
+      record.modelTurns = usedTurns + 1; record.modelRounds = record.modelTurns; record.chargedTokens += tokens; this.write(record)
     })
   }
   acquireActionLease(binding: ChildBinding, id: string, owner: string, request: ChildActionRequest): RuntimeChildActionReceipt {

@@ -30,17 +30,24 @@ test('top-level records and nested collection records are supported without gues
   assert.equal(extractRuntimeEntitySnapshots({ name: 'no stable id' }, 'artifact-1', 'now', 'search_resources').length, 0)
   assert.equal(extractRuntimeEntitySnapshots('order 1024 is pending', 'artifact-2', 'now', 'search_resources').length, 0)
   assert.equal(extractRuntimeEntitySnapshots({ data: [{ uuid: 'u-1', kind: 'customer', email: 'a@example.com' }] }, 'artifact-3', 'now', 'search_resources')[0]?.entityType, 'customer')
+  const customer = extractRuntimeEntitySnapshots({ data: [{ uuid: 'u-1', kind: 'customer', email: 'a@example.com' }] }, 'artifact-3', 'now', 'search_resources')[0]
+  assert.equal(customer?.canonicalId, 'u-1')
+  assert.deepEqual(customer?.aliases, ['a@example.com'])
+  assert.equal(customer?.confidence, 'high')
+  assert.equal(customer?.status, 'verified')
+  assert.equal(extractRuntimeEntitySnapshots({ ok: true, result: { records: [{ id: 'wrapped-1', status: 'ready' }] } }, 'artifact-4', 'now', 'appworld_execute')[0]?.entityId, 'wrapped-1')
 })
 
 test('completed observations carry snapshots and repeated upsert is idempotent', () => {
   const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-entity-snapshot-'))
   initializeProjectDirectory(projectDir)
+  const testLlm = {
+    chat: async () => ({ provider: 'custom' as const, model: 'test', text: '', raw: {} }),
+    getConfig: () => ({ provider: 'custom' as const, protocol: 'responses' as const, model: 'test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+  }
   const loop = new RuntimeLoop({
     projectDir,
-    llm: {
-      chat: async () => ({ provider: 'custom', model: 'test', text: '', raw: {} }),
-      getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
-    },
+    llm: testLlm,
     contextOrganization: { minGroups: 1000 },
     streamDelayMs: 0,
     stepDelayMs: 0,
@@ -54,9 +61,22 @@ test('completed observations carry snapshots and repeated upsert is idempotent',
     ;(loop as any).upsertObservation(observation, 'entity-test')
     const first = loop.exportState().snapshot.observations.items[0]!
     assert.equal(first.entitySnapshots?.length, 1)
+    const saved = loop.exportState()
+    assert.equal(saved.snapshot.semanticState?.observations.length, 1)
+    assert.equal(saved.snapshot.semanticState?.derivedSets.length, 1)
+    assert.equal(saved.snapshot.semanticState?.operationBundle?.phase, 'derived')
+    assert.deepEqual(saved.snapshot.semanticState?.operationBundle?.inputSnapshotRefs, [artifact.id])
     ;(loop as any).upsertObservation(first, 'entity-test')
     const second = loop.exportState().snapshot.observations.items[0]!
     assert.equal(second.entitySnapshots?.length, 1)
+    const restored = new RuntimeLoop({ projectDir, initialState: saved, llm: testLlm, stepDelayMs: 0, streamDelayMs: 0 })
+    try {
+      assert.equal(restored.exportState().snapshot.semanticState?.observations.length, 1)
+      assert.equal(restored.exportState().snapshot.semanticState?.derivedSets.length, 1)
+      assert.equal(restored.exportState().snapshot.semanticState?.operationBundle?.phase, 'derived')
+    } finally {
+      restored.close()
+    }
   } finally {
     loop.close()
     fs.rmSync(projectDir, { recursive: true, force: true })

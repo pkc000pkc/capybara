@@ -169,10 +169,28 @@ test('model reservations are finite and survive worker replacement', () => {
     f.store.reserveModel(f.binding, job.id, 'owner-1', 1000)
     f.store.suspend(f.binding, job.id, 'owner-1'); f.store.claim(f.binding, job.id, 'owner-2')
     f.store.reserveModel(f.binding, job.id, 'owner-2', 2000)
-    assert.throws(() => f.store.reserveModel(f.binding, job.id, 'owner-2', 1), /BUDGET_EXHAUSTED/)
+    assert.throws(() => f.store.reserveModel(f.binding, job.id, 'owner-2', 1), /MODEL_TURN_LIMIT/)
     assert.throws(() => f.store.reserveModel(f.binding, job.id, 'owner-2', NaN), /BUDGET_INVALID/)
     const current = f.store.load(f.binding, job.id)
     assert.equal(current.modelRounds, 2); assert.equal(current.chargedTokens, 3000)
+  } finally { f.close() }
+})
+
+test('model turns are the primary child limit while the token hard gate remains enforced', () => {
+  const f = fixture()
+  const spec: ChildSpec = { ...f.spec, maxModelRounds: undefined, maxModelTurns: 3, maxTotalTokens: 5000 }
+  try {
+    const job = f.store.reserve(f.binding, 'turn-budget', spec).record
+    f.store.claim(f.binding, job.id, 'owner')
+    f.store.reserveModel(f.binding, job.id, 'owner', 1000)
+    f.store.reserveModel(f.binding, job.id, 'owner', 1000)
+    assert.throws(() => f.store.reserveModel(f.binding, job.id, 'owner', 4001), /TOKEN_BUDGET_EXHAUSTED/)
+    f.store.reserveModel(f.binding, job.id, 'owner', 1000)
+    assert.throws(() => f.store.reserveModel(f.binding, job.id, 'owner', 1), /MODEL_TURN_LIMIT/)
+    const current = f.store.load(f.binding, job.id)
+    assert.equal(current.modelTurns, 3)
+    assert.equal(current.modelRounds, 3)
+    assert.equal(current.chargedTokens, 3000)
   } finally { f.close() }
 })
 

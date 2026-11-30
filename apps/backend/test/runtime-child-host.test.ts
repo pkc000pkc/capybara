@@ -64,7 +64,7 @@ test('external process child host completes a readonly A2A request over the vers
     assert.equal(httpChildAgentHostProtocol, 'capybara.a2a.child.v1')
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.equal(result.output, '外部宿主已完成只读核对')
-    assert.deepEqual(result.evidence, { protocol: 'capybara.a2a.child.v1', capabilityIds: ['runtime:search_resources'], budget: { maxModelRounds: 4, maxToolRounds: 8, maxTotalTokens: 40000 } })
+    assert.deepEqual(result.evidence, { protocol: 'capybara.a2a.child.v1', capabilityIds: ['runtime:search_resources'], budget: { maxModelTurns: 4, maxModelRounds: 4, maxToolRounds: 8, maxTotalTokens: 40000 } })
   } finally { await stopExternalHost(external.process) }
 })
 

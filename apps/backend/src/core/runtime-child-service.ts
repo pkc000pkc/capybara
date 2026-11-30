@@ -88,14 +88,17 @@ export class RuntimeChildService {
           const estimatedInput = Math.ceil(JSON.stringify({ messages: request.messages, tools: request.tools, responseFormat: request.responseFormat }).length / 4)
           const remaining = current.spec.maxTotalTokens - current.chargedTokens
           const maxTokens = Math.min(request.maxTokens ?? 2000, remaining - estimatedInput)
-          if (maxTokens < 1) throw new RuntimeModelBudgetError('CHILD_MODEL_BUDGET_EXHAUSTED', 'child has no available output tokens')
+          if (maxTokens < 1) throw new RuntimeModelBudgetError('CHILD_MODEL_TOKEN_BUDGET_EXHAUSTED', 'child has no available output tokens under the hard token limit')
           const bounded: LlmChatRequest = { ...request, maxTokens, signal: request.signal ? AbortSignal.any([request.signal, worker.signal]) : worker.signal }
           const reserve = (tokens: number) => {
             worker.assertAuthority()
             try { this.store.reserveModel(binding, record.id, lease, tokens) }
             catch (error) {
-              if (error instanceof Error && error.message === 'CHILD_MODEL_BUDGET_EXHAUSTED') {
-                throw new RuntimeModelBudgetError('CHILD_MODEL_BUDGET_EXHAUSTED', 'child has reached its attempt or token limit')
+              if (error instanceof Error && error.message === 'CHILD_MODEL_TURN_LIMIT') {
+                throw new RuntimeModelBudgetError('CHILD_MODEL_TURN_LIMIT', 'child has reached its model turn limit')
+              }
+              if (error instanceof Error && error.message === 'CHILD_MODEL_TOKEN_BUDGET_EXHAUSTED') {
+                throw new RuntimeModelBudgetError('CHILD_MODEL_TOKEN_BUDGET_EXHAUSTED', 'child has reached its hard token limit')
               }
               throw error
             }

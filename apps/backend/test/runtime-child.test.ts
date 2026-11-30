@@ -109,6 +109,62 @@ test('async delegation returns a real handle, allows independent work, waits and
   } finally { f.close() }
 })
 
+test('a synchronous delegation batch refreshes authorization between child dispatches', async () => {
+  const tasks: RuntimePlanTask[] = [
+    { id: 'child-a', title: '只读分支 A', phase: 'investigation', owner: 'parent', dependsOn: [], capabilityIds: ['delegate_task'], completionConditions: ['完成 A'], requiredActions: [], evidenceRefs: [], status: 'pending' },
+    { id: 'child-b', title: '只读分支 B', phase: 'investigation', owner: 'parent', dependsOn: [], capabilityIds: ['delegate_task'], completionConditions: ['完成 B'], requiredActions: [], evidenceRefs: [], status: 'pending' },
+  ]
+  let calls = 0
+  const f = fixture(request => {
+    switch (++calls) {
+      case 1:
+        return response(request, { decision: 'propose_plan', planProposal: { goal: '两项独立只读工作', basePlanRevision: 0, tasks } })
+      case 2:
+        return { provider: 'custom', model: 'child-test', text: '', raw: {}, toolCalls: [
+          { name: 'delegate_task', id: 'delegate-a', arguments: { goal: '读取 A', prompt: '只读返回 A。', mode: 'sync', plan_task_id: 'child-a' } },
+          { name: 'delegate_task', id: 'delegate-b', arguments: { goal: '读取 B', prompt: '只读返回 B。', mode: 'sync', plan_task_id: 'child-b' } },
+        ] }
+      case 3: {
+        const handles = request.messages.filter(message => message.role === 'tool' && message.name === 'delegate_task').map(message => JSON.parse(message.content).result)
+        assert.equal(handles.length, 2)
+        assert.ok(handles.every((handle: any) => handle.status === 'succeeded'))
+        return call('read_child_result', 'read-a', { child_id: handles[0].childId })
+      }
+      case 4: {
+        const read = result(request, 'read_child_result')
+        return call('consume_child_result', 'consume-a', { child_id: read.childId, result_hash: read.result_hash, read_receipt_id: read.read_receipt_id, decision: 'accept', reason: '已核对 A。' })
+      }
+      case 5: {
+        const handles = request.messages.filter(message => message.role === 'tool' && message.name === 'delegate_task').map(message => JSON.parse(message.content).result)
+        return call('read_child_result', 'read-b', { child_id: handles[1].childId })
+      }
+      case 6: {
+        const read = result(request, 'read_child_result')
+        return call('consume_child_result', 'consume-b', { child_id: read.childId, result_hash: read.result_hash, read_receipt_id: read.read_receipt_id, decision: 'accept', reason: '已核对 B。' })
+      }
+      case 7: {
+        const reads = request.messages.filter(message => message.role === 'tool' && message.name === 'read_child_result')
+          .map(message => JSON.parse(message.content).result)
+        const consumes = request.messages.filter(message => message.role === 'tool' && message.name === 'consume_child_result')
+          .map(message => JSON.parse(message.content).result)
+        assert.equal(reads.length, 2)
+        assert.equal(consumes.length, 2)
+        return response(request, { decision: 'complete_plan_nodes', planProgress: { basePlanRevision: 1,
+          nodes: tasks.map(task => ({ id: task.id, actionRefs: [`call:read-${task.id.slice(-1)}`, `call:consume-${task.id.slice(-1)}`], evidenceRefs: [] })) } })
+      }
+      default:
+        assert.equal(calls, 8)
+        return finish(request)
+    }
+  }, { planningRequired: true, childAgentHost: async input => ({ ok: true, output: `已完成 ${input.goal}` }) })
+  try {
+    const done = f.until('completed'); f.start(); await done
+    assert.equal(calls, 8)
+    assert.deepEqual(f.loop.exportState().taskControl!.tasks.map(task => task.status), ['completed', 'completed'])
+    assert.equal(f.events.filter(event => event.type === 'tool.call.started' && event.payload.toolName === 'delegate_task').length, 2)
+  } finally { f.close() }
+})
+
 for (const runner of ['host', 'local'] as const) {
   test(`queued ${runner} child recovery preserves its registered runner after the host configuration changes`, async () => {
     let localCalls = 0, hostCalls = 0

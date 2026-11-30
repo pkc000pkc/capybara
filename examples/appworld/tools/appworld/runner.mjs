@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { assertReadonlyCode } from './readonly-policy.mjs'
 
 const workspaceDir = path.resolve(process.env.CAPYBARA_PROJECT_DIR ?? '')
@@ -41,6 +42,25 @@ function errorProtocol() {
   return 'The AppWorld tool call failed. The task is not complete. Retry with another appworld_execute call after checking the current documented state. Do not produce a non-tool response after this error.'
 }
 
+function actionLedger(taskId, code, completed) {
+  const codeHash = createHash('sha256').update(code).digest('hex')
+  const calls = [...code.matchAll(/apis\.([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)/g)]
+    .map(match => `${match[1]}.${match[2]}`)
+  const readOperations = calls.filter(operation => /\.(?:show|list|get|search|find|fetch|describe|check|current|lookup|page|count|authenticate)/i.test(`.${operation}`))
+  const mutationOperations = calls.filter(operation => /\.(?:create|add|update|delete|remove|send|like|comment|request|terminate|cancel|complete)/i.test(`.${operation}`))
+  const targetRefs = [...code.matchAll(/(?:id|ids|email|emails|user_id|track_id|playlist_id|transaction_id)\s*[=:]\s*['"]([^'"]+)['"]/gi)]
+    .map(match => match[1]).filter(Boolean)
+  return {
+    taskId,
+    codeHash,
+    readOperations: [...new Set(readOperations)],
+    mutationOperations: [...new Set(mutationOperations)],
+    targetRefs: [...new Set(targetRefs)],
+    mutationCount: mutationOperations.length,
+    completionProbe: { completed, checkedAt: new Date().toISOString() },
+  }
+}
+
 try {
   const request = await readInput()
   if (!['appworld_execute', 'appworld_readonly_execute'].includes(request.tool)) throw new Error(`unsupported tool: ${request.tool}`)
@@ -61,6 +81,7 @@ try {
       taskId: state.taskId,
       output: typeof output === 'string' ? output : JSON.stringify(output),
       completed,
+      actionLedger: actionLedger(state.taskId, code, completed),
       responseEnvelope: responseEnvelope(completed),
       nextResponse: nextResponse(completed),
     },

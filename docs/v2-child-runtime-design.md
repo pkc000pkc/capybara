@@ -14,7 +14,7 @@
 
 计划委派使用当前活动节点的 `plan_task_id`。省略该字段时，只有恰好一个活动节点有委派能力才可推定。多个子任务应通过一个委派批次提交，每个子任务绑定不同的活动节点。宿主先完整校验批次，再原子创建子任务。授权取该节点与本轮实际投影的交集。新子运行复核派发时的工具版本；MCP 复核工具合同，新连接使用自己的身份执行。
 
-父背景按完整条目和来源引用有界提取，记录文档 ID/revision 与省略数量，避免复制整个父历史。子模型与工具轮次、输出预留和累计 token 预登记在宿主账本；更换 worker 或关闭重连不能重置计数。字符估算属于当前预算近似，模型 tokenizer 校准仍按 CTX-02 验收。
+父背景按完整条目和来源引用有界提取，记录文档 ID/revision 与省略数量，避免复制整个父历史。子模型轮次和工具轮次是主要运行限制，分别由 `maxModelTurns` 与 `maxToolRounds` 表达。累计 token 保留为宿主计量字段和硬门禁，预留、消耗与回冲都写入宿主账本；模型不能通过降低声明值绕过硬门禁。更换 worker 或关闭重连不能重置计数。字符估算属于当前预算近似，模型 tokenizer 校准仍按 CTX-02 验收。
 
 ## 2. 持久化与状态
 
@@ -205,16 +205,16 @@ AppWorld 的 `appworld_execute` 具有外部副作用，并且声明 `replay: ne
 - 工具返回未知的动作
 - 已执行但尚未验证的动作
 
-### 8.6 子预算与根预算的关系不够明确
+### 8.6 子预算与根预算的关系
 
-子任务已经有模型轮数、工具轮数和 token 上限。协议还需要明确：
+子任务使用模型轮次和工具轮次作为主要限制，并保留 token 计量和硬门禁。子任务硬门禁继承根运行的 token 上限，根账本对父代理、子代理和辅助角色统一计量。协议需要明确：
 
 - 子任务预算是否从父任务总预算中预留
 - 子代理实际消耗如何回冲根任务
 - 多个子代理如何竞争剩余预算
 - 父代理能否在预算不足时继续执行
 
-独立执行模式需要防止通过拆分大量子任务绕过根任务预算。
+独立执行模式需要防止通过拆分大量子任务绕过根任务预算。子代理可以请求模型轮次和工具轮次，宿主按根任务策略裁剪并写入最终值。`maxTotalTokens` 由宿主从根任务上限派生，模型只能观察剩余状态，不能把它作为扩大额度的请求参数。根级账本仍然拒绝超过整体上限的请求。
 
 ### 8.7 执行上下文缺少标准胶囊
 
@@ -285,13 +285,15 @@ AppWorld 的 `appworld_execute` 具有外部副作用，并且声明 `replay: ne
   "budget": {
     "rootRemainingTokens": 180000,
     "childReservedTokens": 60000,
-    "maxModelRounds": 8,
+    "maxModelTurns": 8,
     "maxToolRounds": 12
   }
 }
 ```
 
 `readonly` 保持当前行为。`action` 只表示子代理获得了执行资格，具体工具仍然必须经过父层计划节点和当前能力投影授权。
+
+运行时会在存在多个可独立推进的无依赖节点时投影 `delegation_guidance`。该字段只说明是否适合委派、哪些节点已经声明 `delegate_task`、哪些节点需要先修订计划，不授予任何额外能力。即使当前投影尚未包含 `delegate_task`，仍保留这条低频建议，使模型能够先通过计划修订补齐能力，再提交独占的委派调用。
 
 ### 9.2 第二阶段，实现动作租约
 
@@ -383,13 +385,13 @@ AppWorld 的 `appworld_execute` 具有外部副作用，并且声明 `replay: ne
       "planTaskId": "task-a",
       "goal": "完成局部目标 A",
       "capabilityIds": ["..."],
-      "budget": {"maxModelRounds": 8, "maxToolRounds": 12, "maxTotalTokens": 60000}
+      "budget": {"maxModelTurns": 8, "maxToolRounds": 12, "maxTotalTokens": 60000}
     },
     {
       "planTaskId": "task-b",
       "goal": "完成局部目标 B",
       "capabilityIds": ["..."],
-      "budget": {"maxModelRounds": 8, "maxToolRounds": 12, "maxTotalTokens": 60000}
+      "budget": {"maxModelTurns": 8, "maxToolRounds": 12, "maxTotalTokens": 60000}
     }
   ]
 }
@@ -444,7 +446,7 @@ AppWorld 的 `appworld_execute` 具有外部副作用，并且声明 `replay: ne
   "projectPath": "宿主工作目录",
   "capabilityIds": ["runtime:search_resources"],
   "capabilities": [],
-  "budget": {"maxModelRounds": 4, "maxToolRounds": 8, "maxTotalTokens": 40000}
+  "budget": {"maxModelTurns": 4, "maxToolRounds": 8, "maxTotalTokens": 40000}
 }
 ```
 
