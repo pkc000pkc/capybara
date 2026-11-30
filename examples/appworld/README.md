@@ -90,8 +90,8 @@ git commit -m "Add train-derived AppWorld context"
 Run both closed-book test splits from that exact commit:
 
 ```powershell
-node .\scripts\run_experiment.mjs --dataset appworld-test-normal-all-scenarios --project-context .capybara\project_context.json --name "AppWorld test normal closed book" --concurrency 2
-node .\scripts\run_experiment.mjs --dataset appworld-test-challenge-all-scenarios --project-context .capybara\project_context.json --name "AppWorld test challenge closed book" --concurrency 2
+node .\scripts\run_experiment.mjs --dataset appworld-test-normal-all-scenarios --project-context .capybara\project_context.json --name "AppWorld test normal closed book" --concurrency 2 --pass-at-1
+node .\scripts\run_experiment.mjs --dataset appworld-test-challenge-all-scenarios --project-context .capybara\project_context.json --name "AppWorld test challenge closed book" --concurrency 2 --pass-at-1
 node .\scripts\summarize_benchmark.mjs --runs <normal-run-id>,<challenge-run-id>
 ```
 

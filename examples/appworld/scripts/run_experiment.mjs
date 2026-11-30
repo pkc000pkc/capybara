@@ -12,35 +12,35 @@ function parseArgs(argv) {
     timeoutMs: 900000,
     pollMs: 10000,
     quotaSafetyMarginTokens: 250000,
+    passAt1: false,
   }
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
     if (!argument.startsWith('--')) throw new Error(`unexpected argument: ${argument}`)
     const key = argument.slice(2)
-    if (key === 'help') options.help = true
-    else if (key === 'keep-workspaces') options.keepWorkspaces = true
-    else {
-      const value = argv[index + 1]
-      if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`)
-      index += 1
-      if (key === 'backend') options.backend = value
-      else if (key === 'project') options.project = value
-      else if (key === 'token') options.runnerToken = value
-      else if (key === 'dataset') options.datasetId = value
-      else if (key === 'name') options.name = value
-      else if (key === 'run-id') options.runId = value
-      else if (key === 'output') options.output = value
-      else if (key === 'project-context') options.projectContext = value
-      else if (key === 'concurrency') options.concurrency = Number(value)
-      else if (key === 'repetitions') options.repetitions = Number(value)
-      else if (key === 'timeout-ms') options.timeoutMs = Number(value)
-      else if (key === 'poll-ms') options.pollMs = Number(value)
-      else if (key === 'quota-window-tokens') options.quotaWindowTokens = Number(value)
-      else if (key === 'quota-safety-margin-tokens') options.quotaSafetyMarginTokens = Number(value)
-      else if (key === 'sample-ids-file') options.sampleIdsFile = value
-      else if (key === 'resume-from-report') options.resumeFromReport = value
-      else throw new Error(`unknown option: ${argument}`)
-    }
+    if (key === 'help') { options.help = true; continue }
+    if (key === 'keep-workspaces') { options.keepWorkspaces = true; continue }
+    if (key === 'pass-at-1') { options.passAt1 = true; continue }
+    const value = argv[index + 1]
+    if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`)
+    index += 1
+    if (key === 'backend') options.backend = value
+    else if (key === 'project') options.project = value
+    else if (key === 'token') options.runnerToken = value
+    else if (key === 'dataset') options.datasetId = value
+    else if (key === 'name') options.name = value
+    else if (key === 'run-id') options.runId = value
+    else if (key === 'output') options.output = value
+    else if (key === 'project-context') options.projectContext = value
+    else if (key === 'concurrency') options.concurrency = Number(value)
+    else if (key === 'repetitions') options.repetitions = Number(value)
+    else if (key === 'timeout-ms') options.timeoutMs = Number(value)
+    else if (key === 'poll-ms') options.pollMs = Number(value)
+    else if (key === 'quota-window-tokens') options.quotaWindowTokens = Number(value)
+    else if (key === 'quota-safety-margin-tokens') options.quotaSafetyMarginTokens = Number(value)
+    else if (key === 'sample-ids-file') options.sampleIdsFile = value
+    else if (key === 'resume-from-report') options.resumeFromReport = value
+    else throw new Error(`unknown option: ${argument}`)
   }
   return options
 }
@@ -54,6 +54,7 @@ function usage() {
 
   Add --quota-window-tokens <n> to stop before a provider token window is exhausted.
   Add --quota-safety-margin-tokens <n> to keep room for the active case to settle.
+  Add --pass-at-1 to reject repetitions other than one before starting a fair run.
   Add --resume-from-report <path> to run only cases cancelled by an earlier run.
 
   Add --project-context <path> to validate the frozen project context against
@@ -184,6 +185,7 @@ async function report(options, run, quotaGuard) {
   )
   const value = {
     generatedAt: new Date().toISOString(),
+    ...(options.passAt1 ? { evaluationProtocol: 'pass@1' } : {}),
     run,
     ...(options.projectContextValidation ? { projectContextValidation: options.projectContextValidation } : {}),
     ...(quotaGuard ? { quotaGuard } : {}),
@@ -214,6 +216,7 @@ async function main() {
     return
   }
   validateQuotaOptions(options)
+  if (options.passAt1 && options.repetitions !== 1) throw new Error('--pass-at-1 requires --repetitions 1')
   if (!options.runId && !options.datasetId) throw new Error('--dataset or --run-id is required')
   await request(new URL('/hello', options.backend), {}, options.runnerToken)
   let run

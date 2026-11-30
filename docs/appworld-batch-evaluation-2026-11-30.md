@@ -50,4 +50,4 @@
 
 ## pass@1 汇总门禁
 
-AppWorld 汇总脚本现在默认要求每个运行的 `config.repetitions` 等于 `1`，并在汇总结果中写入 `evaluationProtocol: "pass@1"`。多次尝试只允许通过显式 `--allow-pass-at-k` 进入研究性汇总，不能被误当作官方单次尝试分数。
+AppWorld 运行器和汇总脚本现在都支持单次尝试门禁。运行时显式使用 `--pass-at-1` 会在创建实验前拒绝 `repetitions` 不为 `1` 的配置。汇总脚本默认要求每个运行的 `config.repetitions` 等于 `1`，并在汇总结果中写入 `evaluationProtocol: "pass@1"`。多次尝试只允许通过显式 `--allow-pass-at-k` 进入研究性汇总，不能被误当作官方单次尝试分数。
