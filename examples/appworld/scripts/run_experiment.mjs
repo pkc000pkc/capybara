@@ -117,6 +117,12 @@ function validateQuotaOptions(options) {
   }
 }
 
+function validatePassAt1Run(options, run) {
+  if (options.passAt1 && Number(run?.config?.repetitions ?? options.repetitions) !== 1) {
+    throw new Error('--pass-at-1 requires the selected run to use repetitions 1')
+  }
+}
+
 async function request(url, options = {}, runnerToken) {
   const response = await fetch(url, {
     ...options,
@@ -240,6 +246,7 @@ async function main() {
     }, options.runnerToken)
     console.log(`started ${run.id}`)
   }
+  validatePassAt1Run(options, run)
 
   let previous = ''
   let quotaStopRequested = false
