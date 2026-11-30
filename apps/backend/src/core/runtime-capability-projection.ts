@@ -129,7 +129,7 @@ export function runtimeDelegationGuidance(
   const independentReadyTaskIds = task.tasks
     .filter(node => active.has(node.id) && node.status !== 'completed' && node.dependsOn.length === 0)
     .map(node => node.id)
-  const recommended = available && candidateTaskIds.length > 0
+  const recommended = available && (candidateTaskIds.length > 0 || independentReadyTaskIds.length >= 2)
   const reason = !available
     ? 'delegate_task 不在当前投影中，先由宿主进入允许委派的阶段。'
     : candidateTaskIds.length > 0

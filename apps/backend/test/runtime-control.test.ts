@@ -391,7 +391,7 @@ test('delegation guidance recommends only active plan nodes that explicitly gran
   assert.deepEqual(guidance.independentReadyTaskIds, ['read-a', 'read-b'])
 
   const noGrant = runtimeDelegationGuidance({ ...task, tasks: task.tasks.map(node => ({ ...node, capabilityIds: ['search_resources'] as const })) } as any, ['delegate_task'])
-  assert.equal(noGrant.recommended, false)
+  assert.equal(noGrant.recommended, true)
   assert.match(noGrant.reason, /尚未声明委派能力|独立委派节点/)
 
   const planAmendmentPrompt = buildV2RuntimePrompt({ ...envelope(), documentRevision: 1, projectionProfile: 'test', pendingCandidateCount: 0,
