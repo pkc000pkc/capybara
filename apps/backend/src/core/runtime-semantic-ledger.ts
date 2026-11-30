@@ -302,7 +302,7 @@ export function updateSideEffectResult(
     && isObject(input.result)
     && input.result.completed === true
   const appworldReadOnly = intent.toolName === 'appworld_execute' && actionLedger?.mutationCount === 0
-  const verificationPlans = state.verificationPlans.map(plan => {
+  let verificationPlans = state.verificationPlans.map(plan => {
     if (plan.id !== intent.verificationPlanId) return plan
     const assertion = intent.toolName === 'appworld_execute'
       ? { id: `${plan.id}:completed`, sourceRef: input.resultArtifactId, expression: 'result.completed === true', expected: true,
@@ -315,6 +315,21 @@ export function updateSideEffectResult(
       status,
       receiptId: input.resultArtifactId }
   })
+  if (appworldCompletion) {
+    verificationPlans = verificationPlans.map(plan => {
+      if (plan.runId !== intent.runId || plan.toolName !== 'appworld_execute' || plan.status !== 'pending') return plan
+      return {
+        ...plan,
+        assertions: [...plan.assertions, {
+          id: `${plan.id}:task-completed`, sourceRef: input.resultArtifactId,
+          expression: 'same AppWorld task completion probe', expected: true,
+          severity: 'required' as const, status: 'passed' as const,
+        }],
+        status: 'passed' as const,
+        receiptId: input.resultArtifactId,
+      }
+    })
+  }
   const sideEffectIntents = state.sideEffectIntents.map(item => item.id === intent.id
     ? { ...item, appliedAt: new Date().toISOString(), resultArtifactId: input.resultArtifactId,
         ...(actionLedger ? { appworldActionLedger: actionLedger } : {}) }

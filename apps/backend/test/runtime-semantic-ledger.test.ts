@@ -185,6 +185,40 @@ test('read-only AppWorld helper code does not look like a mutation', () => {
   assert.deepEqual(created.intent.mutationOperations, [])
 })
 
+test('AppWorld completion probe settles earlier successful mutation plans in the same run', () => {
+  const mutation = createSideEffectIntent({
+    id: 'intent-mutation', runId: 'run-complete', stepId: 'step-1', callId: 'call-1', toolName: 'appworld_execute',
+    arguments: { code: 'apis.venmo.create_payment_request(user_id="user-2")' },
+    sideEffects: 'external', sourceRefs: ['artifact-source'], createdAt: '2026-11-29T00:00:00.000Z',
+  })
+  const completion = createSideEffectIntent({
+    id: 'intent-completion', runId: 'run-complete', stepId: 'step-2', callId: 'call-2', toolName: 'appworld_execute',
+    arguments: { code: 'apis.supervisor.complete_task()' },
+    sideEffects: 'external', sourceRefs: ['artifact-source'], createdAt: '2026-11-29T00:00:01.000Z',
+  })
+  assert.ok(mutation && completion)
+  const afterMutation = updateSideEffectResult({
+    ...createRuntimeSemanticState(), sideEffectIntents: [mutation.intent, completion.intent],
+    verificationPlans: [mutation.verification, completion.verification],
+  }, {
+    intentId: mutation.intent.id, resultArtifactId: 'artifact-mutation', result: {
+      completed: false,
+      actionLedger: { taskId: 'task-1', codeHash: 'a'.repeat(64), readOperations: [], mutationOperations: ['venmo.create_payment_request'],
+        targetRefs: ['user-2'], mutationCount: 1, completionProbe: { completed: false, checkedAt: '2026-11-29T00:00:02.000Z' } },
+    }, ok: true,
+  })
+  assert.equal(afterMutation.verificationPlans.find(plan => plan.id === mutation.verification.id)?.status, 'pending')
+  const completed = updateSideEffectResult(afterMutation, {
+    intentId: completion.intent.id, resultArtifactId: 'artifact-completion', result: {
+      completed: true,
+      actionLedger: { taskId: 'task-1', codeHash: 'b'.repeat(64), readOperations: [], mutationOperations: [],
+        targetRefs: [], mutationCount: 0, completionProbe: { completed: true, checkedAt: '2026-11-29T00:00:03.000Z' } },
+    }, ok: true,
+  })
+  assert.equal(completed.verificationPlans.find(plan => plan.id === mutation.verification.id)?.status, 'passed')
+  assert.equal(completed.verificationPlans.find(plan => plan.id === completion.verification.id)?.status, 'passed')
+})
+
 test('failed side effects enter reconciliation instead of verified', () => {
   const created = createSideEffectIntent({
     id: 'intent-failed', runId: 'run-1', stepId: 'step-1', callId: 'call-1', toolName: 'send_message',
