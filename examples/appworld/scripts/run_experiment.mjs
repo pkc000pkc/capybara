@@ -6,6 +6,7 @@ function parseArgs(argv) {
   const options = {
     backend: 'http://127.0.0.1:3005',
     project: '.',
+    runnerToken: process.env.CAPYBARA_RUNNER_TOKEN,
     concurrency: 2,
     repetitions: 1,
     timeoutMs: 900000,
@@ -24,6 +25,7 @@ function parseArgs(argv) {
       index += 1
       if (key === 'backend') options.backend = value
       else if (key === 'project') options.project = value
+      else if (key === 'token') options.runnerToken = value
       else if (key === 'dataset') options.datasetId = value
       else if (key === 'name') options.name = value
       else if (key === 'run-id') options.runId = value
@@ -47,6 +49,8 @@ function usage() {
   return `Usage:
   node scripts/run_experiment.mjs --dataset <id> [--name <name>] [--concurrency 1-4]
   node scripts/run_experiment.mjs --run-id <id>
+
+  Set CAPYBARA_RUNNER_TOKEN or add --token <token> when the local runner requires auth.
 
   Add --quota-window-tokens <n> to stop before a provider token window is exhausted.
   Add --quota-safety-margin-tokens <n> to keep room for the active case to settle.
@@ -112,10 +116,14 @@ function validateQuotaOptions(options) {
   }
 }
 
-async function request(url, options = {}) {
+async function request(url, options = {}, runnerToken) {
   const response = await fetch(url, {
     ...options,
-    headers: { 'content-type': 'application/json', ...(options.headers ?? {}) },
+    headers: {
+      'content-type': 'application/json',
+      ...(runnerToken ? { authorization: `Bearer ${runnerToken}` } : {}),
+      ...(options.headers ?? {}),
+    },
     signal: AbortSignal.timeout(options.timeoutMs ?? 30000),
   })
   const value = await response.json().catch(() => null)
@@ -139,7 +147,7 @@ async function allCases(options, runId) {
     const url = projectUrl(options, `/api/experiments/${runId}/cases`)
     url.searchParams.set('offset', String(offset))
     url.searchParams.set('limit', '500')
-    const page = await request(url)
+    const page = await request(url, {}, options.runnerToken)
     items.push(...page.items)
     offset += page.items.length
     if (offset >= page.total || page.items.length === 0) return items
@@ -168,7 +176,7 @@ async function validateProjectContext(options) {
 
 async function report(options, run, quotaGuard) {
   const cases = await allCases(options, run.id)
-  const tools = await request(projectUrl(options, `/api/experiments/${run.id}/tools`))
+  const tools = await request(projectUrl(options, `/api/experiments/${run.id}/tools`), {}, options.runnerToken)
   const statusCounts = Object.fromEntries(
     [...new Set(cases.map((item) => item.status))]
       .sort()
@@ -207,10 +215,10 @@ async function main() {
   }
   validateQuotaOptions(options)
   if (!options.runId && !options.datasetId) throw new Error('--dataset or --run-id is required')
-  await request(new URL('/hello', options.backend))
+  await request(new URL('/hello', options.backend), {}, options.runnerToken)
   let run
   if (options.runId) {
-    run = await request(projectUrl(options, `/api/experiments/${options.runId}`))
+    run = await request(projectUrl(options, `/api/experiments/${options.runId}`), {}, options.runnerToken)
   } else {
     options.projectContextValidation = await validateProjectContext(options)
     const sampleIds = await sampleIdsFromOptions(options)
@@ -226,7 +234,7 @@ async function main() {
         ...(sampleIds ? { sampleIds } : {}),
       }),
       timeoutMs: 60000,
-    })
+    }, options.runnerToken)
     console.log(`started ${run.id}`)
   }
 
@@ -247,7 +255,7 @@ async function main() {
     if (progress !== previous) console.log(`${new Date().toISOString()} ${progress}`)
     previous = progress
     await new Promise((resolve) => setTimeout(resolve, options.pollMs))
-    run = await request(projectUrl(options, `/api/experiments/${run.id}`))
+    run = await request(projectUrl(options, `/api/experiments/${run.id}`), {}, options.runnerToken)
     if (quotaGuard && run.status === 'running') {
       const cases = await allCases(options, run.id)
       quotaGuard.observedTokens = usageTotal(cases)
@@ -261,7 +269,7 @@ async function main() {
         await request(projectUrl(options, `/api/experiments/${run.id}/cancel`), {
           method: 'POST',
           body: JSON.stringify({ reason: quotaGuard.reason }),
-        })
+        }, options.runnerToken)
       } else if (!quotaStopRequested && quotaGuard.observedTokens >= quotaGuard.stopAtTokens) {
         quotaStopRequested = true
         quotaGuard.stoppedAtTokens = quotaGuard.observedTokens
@@ -270,7 +278,7 @@ async function main() {
         await request(projectUrl(options, `/api/experiments/${run.id}/cancel`), {
           method: 'POST',
           body: JSON.stringify({ reason: quotaGuard.reason }),
-        })
+        }, options.runnerToken)
       }
     }
   }
