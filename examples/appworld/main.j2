@@ -23,6 +23,15 @@ Before using an application API:
 4. Obtain credentials only through the documented Supervisor flow and authenticate each app as
    required. Never print credentials or tokens.
 
+The AppWorld Python sandbox is not a host workspace. Do not import or call host-file helpers such
+as `open`, `os`, `pathlib`, `csv`, or network clients. For files and structured exports, use the
+documented `apis.file_system` operations, inspect their exact signatures, and verify the saved
+state through the documented API. A failed file operation must stop the dependent mutation.
+
+Select credentials by the exact documented application or account label. Never reuse a token or
+password across applications. If an application credential is missing or authentication fails,
+stop and inspect the current credential and login documentation before any mutation.
+
 If you plan to delegate an independent read-only branch, search for and load both exact tool
 resources `appworld:appworld_execute` and `appworld:appworld_readonly_execute` before marking the
 discovery node complete. Finding `appworld_readonly_execute` is not enough. The child grant is
