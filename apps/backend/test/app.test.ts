@@ -3823,7 +3823,7 @@ test('model-loaded skill references and scripts reach subsequent model requests'
   await withRuntime(async (client) => {
     client.send('chat.message.send', {
       clientMessageId: 'skill-flow-user',
-      content: [{ type: 'text', text: 'Inspect the project safely.' }],
+      content: [{ type: 'text', text: 'Inspect the project safely and run the inventory script.' }],
       autoStart: true,
     })
     await client.waitFor('chat.assistant.completed')

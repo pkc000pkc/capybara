@@ -6,6 +6,7 @@ import {
   appworldInstructionScopeFailure,
   selectAppworldTaskInstruction,
 } from '#core/appworld-instruction-scope'
+import { instructionScopeBlock } from '#core/instruction-scope'
 
 const playInstruction = 'Start playing the existing collection that best matches.'
 
@@ -124,6 +125,104 @@ test('the gate reads the user instruction, not the model plan or a child prompt'
   )
 })
 
+test('production writes are denied unless the user instruction authorizes that operation', () => {
+  const readInstruction = 'Read the existing file.'
+  assert.equal(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'read_file', args: { file_name: 'notes.txt' }, sideEffects: 'none',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'login', args: {}, sideEffects: 'external',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'complete_task', args: {}, sideEffects: 'external',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'show_api_doc', args: { api_name: 'create_note' }, sideEffects: 'none',
+  }), undefined)
+  assert.deepEqual(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: readInstruction, toolName: 'delete_file', args: { file_name: 'notes.txt' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['delete_file'])
+  assert.equal(instructionScopeBlock({
+    instruction: 'Write the existing file.', toolName: 'write_file', args: { file_name: 'notes.txt', content: 'kept' }, sideEffects: 'workspace-write',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: 'Edit the existing file.', toolName: 'edit_file', args: { file_name: 'notes.txt', old_text: 'a', new_text: 'b' }, sideEffects: 'workspace-write',
+  }), undefined)
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Write the existing file.', toolName: 'edit_file', args: { file_name: 'notes.txt', old_text: 'a', new_text: 'b' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['edit_file'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Do not write the file. Read it.', toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: '不要写入文件。', toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+  assert.equal(instructionScopeBlock({
+    instruction: '写入已经存在的文件。', toolName: 'write_file', args: { file_name: 'notes.txt', content: 'kept' }, sideEffects: 'workspace-write',
+  }), undefined)
+})
+
+test('child prompts and model plans cannot widen the production write scope', () => {
+  const instruction = selectAppworldTaskInstruction({
+    goal: 'Write a new file.',
+    planGoal: 'Delete the existing file.',
+    childUserInstruction: 'Read the existing file.',
+  })
+  assert.equal(instruction, 'Read the existing file.')
+  assert.deepEqual(instructionScopeBlock({
+    instruction, toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+  assert.equal(instructionScopeBlock({
+    instruction, toolName: 'read_file', args: { file_name: 'notes.txt' }, sideEffects: 'none',
+  }), undefined)
+  const missingParent = selectAppworldTaskInstruction({ goal: 'Write a new file.', childUserInstruction: '' })
+  assert.deepEqual(instructionScopeBlock({
+    instruction: missingParent, toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+})
+
+test('workflow orchestration is not itself a resource write, and inner mutations still require authorization', () => {
+  assert.equal(instructionScopeBlock({
+    instruction: 'Read the existing file.', toolName: 'execute_workflow', args: { version: 1, goal: 'Write a file', steps: [] }, sideEffects: 'workspace-write',
+  }), undefined)
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Read the existing file.', toolName: 'appworld_execute', args: { code: 'apis.notes.create_note(title="new")' }, sideEffects: 'external',
+  })?.blockedOperations, ['create_note'])
+  assert.equal(instructionScopeBlock({
+    instruction: 'Read the existing file.',
+    toolName: 'appworld_execute',
+    args: { code: 'apis.auth.login(username="user", password="secret")\napis.api_docs.show_api_doc(app_name="notes", api_name="create_note")\napis.supervisor.complete_task()' },
+    sideEffects: 'external',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: 'Create a note.', toolName: 'appworld_execute', args: { code: 'apis.notes.create_note(title="new")' }, sideEffects: 'external',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: '下载已有资料。', toolName: 'browser_action', args: { action: 'download', url: 'https://example.com/file' }, sideEffects: 'external',
+  }), undefined)
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Read the existing page.', toolName: 'browser_action', args: { action: 'download', url: 'https://example.com/file' }, sideEffects: 'external',
+  })?.blockedOperations, ['download'])
+  assert.equal(instructionScopeBlock({
+    instruction: 'Read the existing page.', toolName: 'browser_action', args: { action: 'read', url: 'https://example.com/file' }, sideEffects: 'external',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: 'Install the reviewed tool.', toolName: 'request_skill_install', args: { repo: 'example/skills', path: 'skills/tool/SKILL.md', commit: 'a'.repeat(40) }, sideEffects: 'workspace-write',
+  }), undefined)
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Read the existing file.', toolName: 'request_skill_install', args: { repo: 'example/skills', path: 'skills/tool/SKILL.md', commit: 'a'.repeat(40) }, sideEffects: 'workspace-write',
+  })?.blockedOperations, ['request_skill_install'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Inspect the project.', toolName: 'run_skill_script', args: { skill_id: 'files', path: 'scripts/inventory.mjs', argv: [] }, sideEffects: 'external',
+  })?.blockedOperations, ['run_skill_script'])
+  assert.equal(instructionScopeBlock({
+    instruction: 'Run the inventory script.', toolName: 'run_skill_script', args: { skill_id: 'files', path: 'scripts/inventory.mjs', argv: [] }, sideEffects: 'external',
+  }), undefined)
+})
+
 test('workflow-resolved appworld_execute code uses the same instruction scope', () => {
   const resolvedStepArguments = code('apis.library.create_playlist(title="new")\napis.library.add_song_to_playlist(collection_id="new", item_id="chosen")')
   const workflowGoal = 'Create a collection and add the chosen item.'
@@ -134,16 +233,17 @@ test('workflow-resolved appworld_execute code uses the same instruction scope', 
   )
 })
 
-test('the prewrite boundary gates direct and workflow appworld_execute calls before dispatch', () => {
+test('the prewrite boundary gates direct and workflow calls before dispatch', () => {
   const source = fs.readFileSync(new URL('../src/core/runtime-loop.ts', import.meta.url), 'utf8')
   const executeStart = source.indexOf('private async executeToolStep')
   const resolve = source.indexOf('resolveWorkflowValue(definition.arguments', executeStart)
-  const gate = source.indexOf('appworldInstructionScopeBlock(this.appworldTaskInstruction(), request.arguments)', executeStart)
+  const gate = source.indexOf('evaluateInstructionScope({', executeStart)
   const dispatch = source.indexOf('this.toolDispatcher.dispatch', executeStart)
   assert.ok(executeStart > 0)
   assert.ok(resolve > executeStart)
   assert.ok(gate > resolve)
   assert.ok(dispatch > gate)
   assert.match(source, /userInstruction: this\.childExecution \? \(this\.childExecution\.userInstruction \?\? ''\) : this\.taskControl\.goal/)
-  assert.match(source, /appworldInstructionScopeFailure\(instructionScopeBlock\)/)
+  assert.match(source, /instructionScopeFailure\(instructionScope\)/)
+  assert.equal(source.slice(executeStart, dispatch).includes("request.name === 'appworld_execute'\n      ?"), false)
 })

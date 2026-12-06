@@ -231,7 +231,7 @@ import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-poli
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
-import { appworldInstructionScopeBlock, appworldInstructionScopeFailure, selectAppworldTaskInstruction } from '#core/appworld-instruction-scope'
+import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -6768,14 +6768,17 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
-    const instructionScopeBlock = request.name === 'appworld_execute'
-      ? appworldInstructionScopeBlock(this.appworldTaskInstruction(), request.arguments)
-      : undefined
+    const instructionScope = evaluateInstructionScope({
+      instruction: this.appworldTaskInstruction(),
+      toolName: request.name,
+      args: request.arguments,
+      sideEffects: projectTool?.sideEffects ?? internalTool?.sideEffects ?? 'none',
+    })
     const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
       && request.name === 'appworld_execute'
       && semanticSideEffect.intent.mutationOperations.length > 0
-    if (instructionScopeBlock) {
-      const failure = appworldInstructionScopeFailure(instructionScopeBlock)
+    if (instructionScope) {
+      const failure = instructionScopeFailure(instructionScope)
       result = {
         id: request.id,
         name: request.name,
