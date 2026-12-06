@@ -188,7 +188,7 @@ function mutationOperations(value: unknown): string[] {
   return [...new Set(matches.map(item => item.toLowerCase()))].slice(0, 32)
 }
 
-function appworldMutationOperations(value: unknown): string[] {
+export function appworldMutationOperations(value: unknown): string[] {
   const text = typeof value === 'string'
     ? value
     : isObject(value) && typeof value.code === 'string' ? value.code : ''

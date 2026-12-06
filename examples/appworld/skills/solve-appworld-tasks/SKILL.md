@@ -39,7 +39,10 @@ success.
 
 ## Do not improvise on the user’s content
 
-Do not freely modify the user's existing content to make a task work. Use what already exists. If nothing fully meets the requirement, choose the closest existing match; do not add, merge, or rewrite the user's data to close the gap. Verify the relevant fields from documented APIs before deciding, and do not guess from counts, titles, or appearances.
+Do not create, add to, merge, or otherwise invent collections to close a gap. If nothing
+fully meets the requirement, use the closest already-existing item. Verify the relevant
+fields from documented APIs before deciding, and do not guess from counts, titles, or
+appearances.
 
 ## Constraints
 

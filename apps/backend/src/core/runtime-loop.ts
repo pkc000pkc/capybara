@@ -231,6 +231,7 @@ import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-poli
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
+import { appworldInstructionScopeBlock, appworldInstructionScopeFailure, selectAppworldTaskInstruction } from '#core/appworld-instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -371,7 +372,7 @@ export interface RuntimeLoopOptions {
   }) => Promise<RuntimeChildAgentResult>
   childAgentEnabled?: boolean
   childAgentMode?: boolean
-  childExecution?: { childId: string; parent: ChildBinding; capabilityIds: string[]; assignment?: ChildSpec['assignment']; parentContext: string; maxToolRounds: number; executionMode?: 'readonly' | 'action'; attemptId?: string; assertAuthority: () => void; authorizeAction?: (request: ChildActionRequest) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt; recordActionResult?: (result: ChildActionResult) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt }
+  childExecution?: { childId: string; parent: ChildBinding; capabilityIds: string[]; assignment?: ChildSpec['assignment']; parentContext: string; maxToolRounds: number; executionMode?: 'readonly' | 'action'; attemptId?: string; userInstruction?: string; assertAuthority: () => void; authorizeAction?: (request: ChildActionRequest) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt; recordActionResult?: (result: ChildActionResult) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt }
 }
 
 export interface RuntimeSkillMarketplace {
@@ -6549,6 +6550,14 @@ export class RuntimeLoop extends Loop {
     return { ...request, authorization: { projection, admittedStateRevision: this.taskControl.stateRevision } }
   }
 
+  private appworldTaskInstruction(): string {
+    return selectAppworldTaskInstruction({
+      goal: this.taskControl.goal,
+      planGoal: this.taskControl.planGoal,
+      ...(this.childExecution ? { childUserInstruction: this.childExecution.userInstruction ?? '' } : {}),
+    })
+  }
+
   private async executeToolStep(
     step: TimelineStep,
     correlationId: string,
@@ -6759,10 +6768,24 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
+    const instructionScopeBlock = request.name === 'appworld_execute'
+      ? appworldInstructionScopeBlock(this.appworldTaskInstruction(), request.arguments)
+      : undefined
     const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
       && request.name === 'appworld_execute'
       && semanticSideEffect.intent.mutationOperations.length > 0
-    if (semanticPrewriteBlocked) {
+    if (instructionScopeBlock) {
+      const failure = appworldInstructionScopeFailure(instructionScopeBlock)
+      result = {
+        id: request.id,
+        name: request.name,
+        ok: false,
+        error: failure,
+        startedAt,
+        completedAt: now(),
+        durationMs: 0,
+      }
+    } else if (semanticPrewriteBlocked) {
       result = {
         id: request.id,
         name: request.name,
@@ -12725,7 +12748,9 @@ export class RuntimeLoop extends Loop {
       contextAssistant: { ...this.contextAssistant, llm: worker.llm(this.contextProcessingLlm()) },
       childExecution: { childId: job.id, parent: { sessionId: job.parentSessionId, taskId: job.parentTaskId, runId: job.parentRunId }, capabilityIds: job.spec.capabilityIds,
         assignment: job.spec.assignment, parentContext: job.spec.parentContext, maxToolRounds: job.spec.maxToolRounds,
-        executionMode: job.spec.executionMode ?? 'readonly', attemptId: job.spec.attemptId, assertAuthority: worker.assertAuthority,
+        executionMode: job.spec.executionMode ?? 'readonly', attemptId: job.spec.attemptId,
+        userInstruction: this.childExecution ? (this.childExecution.userInstruction ?? '') : this.taskControl.goal,
+        assertAuthority: worker.assertAuthority,
         authorizeAction: worker.authorizeAction, recordActionResult: worker.recordActionResult } })
     this.activeChildLoops.add(childLoop)
     try {
