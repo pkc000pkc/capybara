@@ -317,7 +317,8 @@ export function updateSideEffectResult(
   })
   if (appworldCompletion) {
     verificationPlans = verificationPlans.map(plan => {
-      if (plan.runId !== intent.runId || plan.toolName !== 'appworld_execute' || plan.status !== 'pending') return plan
+      if (plan.runId !== intent.runId || plan.toolName !== 'appworld_execute'
+        || !['pending', 'failed'].includes(plan.status)) return plan
       return {
         ...plan,
         assertions: [...plan.assertions, {

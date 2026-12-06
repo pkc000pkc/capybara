@@ -304,7 +304,17 @@ function parseRuntimeEnvelope(value: unknown): RuntimeEnvelope {
 export function parseModelOutput(text: string): ModelOutput {
   let value: unknown
   try {
-    value = JSON.parse(text.trim())
+    const trimmed = text.trim()
+    // Some OpenAI-compatible models still wrap a JSON response in one
+    // Markdown fence even when the prompt and response format require JSON.
+    // Accept exactly one complete fence and no surrounding prose.
+    let jsonText = trimmed
+    if (trimmed.startsWith('```') && trimmed.endsWith('```')) {
+      const firstLineEnd = trimmed.indexOf('\n')
+      const opening = firstLineEnd === -1 ? trimmed : trimmed.slice(0, firstLineEnd).trim().toLowerCase()
+      if (opening === '```' || opening === '```json') jsonText = trimmed.slice(firstLineEnd + 1, -3).trim()
+    }
+    value = JSON.parse(jsonText)
   } catch {
     throw new Error('LLM response must be a JSON object containing status and content')
   }

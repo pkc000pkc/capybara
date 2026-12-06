@@ -743,7 +743,7 @@ test('a plain draft answer keeps the original result and requires a verified fin
       return { ...reply(request, {}), text: draft }
     }
     assert.equal(calls, 3)
-    assert.equal(request.responseFormat, 'text')
+    assert.equal(request.responseFormat, 'json')
     assert.deepEqual(request.tools, [])
     assert.ok(request.messages.some(message => message.role === 'assistant' && message.content === draft))
     assert.ok(request.messages.some(message => message.role === 'tool' && message.toolCallId === 'proof-read'))

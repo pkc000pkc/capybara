@@ -76,6 +76,37 @@ test('complete file dispositions can fold a tool group processed across multiple
   }
 })
 
+test('V3 accepts a classification that omits empty project anchors', async () => {
+  const { history, project, session } = fixture('工具返回：退款仍待处理，金额为 125 美元。')
+  const result = await organizeContext({
+    version: 3,
+    history: history.snapshot(),
+    project: project.exportState(),
+    session: session.exportState(),
+    runtimeState: {},
+    originalSystemPrompt: '按来源整理当前任务信息。',
+    projectGate: () => undefined,
+    chat: async request => {
+      const input = JSON.parse(request.messages[1]!.content)
+      const source = input.sources.find((item: { text?: string; origin?: string; hostMetadata?: boolean }) => item.text && item.origin === 'tool' && !item.hostMetadata)
+      assert.ok(source)
+      return {
+        provider: 'custom', model: 'organizer-test', raw: {},
+        text: JSON.stringify({
+          batch: input.batch,
+          observations: [{ sources: [source.ref], classification: {
+            durability: 'session', target: 'session', confidence: 'high', reason: '当前任务需要核对这条工具结果',
+          } }],
+          edits: [{ scope: 'session', operation: 'add_entry', observation: 1, headingPath: ['退款'] }],
+          archives: [], fold: true, uncertainties: [],
+        }),
+      }
+    },
+  })
+  assert.ok(result)
+  assert.ok(result.session.document.information.some(entry => entry.body.includes('退款仍待处理')))
+})
+
 test('V4 retains verified page groups while organizing independent tool evidence', async () => {
   const { history, project, session } = fixture('账本记录显示退款仍待处理。')
   history.append({ id: 'page-header', origin: 'model', message: { role: 'assistant', content: '',

@@ -13,6 +13,7 @@ function parseArgs(argv) {
     pollMs: 10000,
     quotaSafetyMarginTokens: 250000,
     passAt1: false,
+    planningRequired: false,
   }
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
@@ -21,6 +22,7 @@ function parseArgs(argv) {
     if (key === 'help') { options.help = true; continue }
     if (key === 'keep-workspaces') { options.keepWorkspaces = true; continue }
     if (key === 'pass-at-1') { options.passAt1 = true; continue }
+    if (key === 'planning-required') { options.planningRequired = true; continue }
     const value = argv[index + 1]
     if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`)
     index += 1
@@ -35,6 +37,7 @@ function parseArgs(argv) {
     else if (key === 'concurrency') options.concurrency = Number(value)
     else if (key === 'repetitions') options.repetitions = Number(value)
     else if (key === 'timeout-ms') options.timeoutMs = Number(value)
+    else if (key === 'max-total-tokens') options.maxTotalTokens = Number(value)
     else if (key === 'poll-ms') options.pollMs = Number(value)
     else if (key === 'quota-window-tokens') options.quotaWindowTokens = Number(value)
     else if (key === 'quota-safety-margin-tokens') options.quotaSafetyMarginTokens = Number(value)
@@ -55,6 +58,8 @@ function usage() {
   Add --quota-window-tokens <n> to stop before a provider token window is exhausted.
   Add --quota-safety-margin-tokens <n> to keep room for the active case to settle.
   Add --pass-at-1 to reject repetitions other than one before starting a fair run.
+  Add --planning-required to require one independent planning round before tool execution.
+  Add --max-total-tokens <n> to set a fixed per-case actor and organizer token ceiling.
   Add --resume-from-report <path> to run only cases cancelled by an earlier run.
 
   Add --project-context <path> to validate the frozen project context against
@@ -239,6 +244,8 @@ async function main() {
         concurrency: options.concurrency,
         repetitions: options.repetitions,
         timeoutMs: options.timeoutMs,
+        ...(options.planningRequired ? { planningRequired: true } : {}),
+        ...(options.maxTotalTokens === undefined ? {} : { maxTotalTokens: options.maxTotalTokens }),
         keepWorkspaces: options.keepWorkspaces ?? false,
         ...(sampleIds ? { sampleIds } : {}),
       }),

@@ -88,6 +88,11 @@ test('runtime utility validates cache shape and parses model output', () => {
     status: 'completed',
     content: 'done',
   })
+  assert.deepEqual(parseModelOutput('```json\n{"status":"completed","content":"done"}\n```'), {
+    status: 'completed',
+    content: 'done',
+  })
+  assert.throws(() => parseModelOutput('说明\n```json\n{"status":"completed","content":"done"}\n```'), /JSON object containing status and content/)
   const envelopeOutput = parseModelOutput(JSON.stringify({
     status: 'completed',
     content: 'done',
