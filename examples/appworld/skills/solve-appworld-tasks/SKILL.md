@@ -37,6 +37,10 @@ the collection again and compare the full stable-ID set. Repair any remaining de
 complete the task while a requested add or removal is missing, even if the mutation response says
 success.
 
+## Do not improvise on the user’s content
+
+Do not freely modify the user's existing content to make a task work. Use what already exists. If nothing fully meets the requirement, choose the closest existing match; do not add, merge, or rewrite the user's data to close the gap. Verify the relevant fields from documented APIs before deciding, and do not guess from counts, titles, or appearances.
+
 ## Constraints
 
 - Treat each execution result as authoritative and preserve state across calls.
