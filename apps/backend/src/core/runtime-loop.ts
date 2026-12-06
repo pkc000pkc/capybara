@@ -591,6 +591,13 @@ export class RuntimeLoop extends Loop {
   private readonly childRecords = new Map<string, ChildRecord>()
   private readonly childAgentMode: boolean
   private readonly childReadOnly: boolean
+  /**
+   * Counts status observations made while the parent is waiting for the same
+   * active child set. A wait cycle is the unit of progress. Repeated polling
+   * without registering a wait only burns model turns and cannot make a child
+   * finish sooner.
+   */
+  private readonly delegationWaitPolls = new Map<string, number>()
   private readonly projectContextReadOnly: boolean
   private readonly hookRegistry: HookRegistry
   private llm: RuntimeLlm
@@ -5295,6 +5302,7 @@ export class RuntimeLoop extends Loop {
     const limit = maxRetries === -1 ? -1 : Math.max(3, maxRetries)
     if ((limit !== -1 && repairs >= limit) || (this.maxToolRounds !== -1 && this.continuationRound >= this.maxToolRounds)) return false
     step.detail = { ...step.detail, outputRepair: true, outputRepairAttempt: repairs + 1,
+      ...(responseText ? { forceJsonResponse: true } : {}),
       ...(controlOnly || controlPlainResponse ? { controlOnlyRepair: true } : {}),
       ...(controlPlainResponse ? { controlPlainResponse: true } : {}) }
     diagnosticLog('model.output_repair', { attempt: repairs + 1, maxAttempts: limit, responseArtifactId })
@@ -5391,6 +5399,7 @@ export class RuntimeLoop extends Loop {
     const previousModel = this.timeline.slice(0, step.index).reverse().find(item => item.type === 'model')
     const controlOnlyRepair = previousModel?.detail?.controlOnlyRepair === true
     const controlPlainResponse = controlOnlyRepair && previousModel?.detail?.controlPlainResponse === true
+    const forceJsonResponse = previousModel?.detail?.forceJsonResponse === true
     const toolRoundsExhausted = this.maxToolRounds !== -1 && this.toolRound >= this.maxToolRounds
     const catalogCheckpoint = !controlOnlyRepair && !toolRoundsExhausted ? this.childCatalogCheckpoint(step.index) : undefined
     if (catalogCheckpoint) step.detail = { ...step.detail, catalogCheckpoint }
@@ -5608,7 +5617,7 @@ export class RuntimeLoop extends Loop {
     const request: LlmChatRequest = {
       messages: modelMessages,
       tools: requestTools,
-      responseFormat: requestTools.length || controlPlainResponse ? 'text' : 'json',
+      responseFormat: forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json',
       maxTokens: outputBudget,
       ...(this.sessionId
         ? {
@@ -5994,10 +6003,12 @@ export class RuntimeLoop extends Loop {
         if (error instanceof RuntimeStageError && error.code === 'APPWORLD_WORKFLOW_REQUIRED'
           && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, '',
             'Native batch rejected (APPWORLD_WORKFLOW_REQUIRED). No AppWorld call from that batch ran. Submit one execute_workflow call and place the predictable AppWorld execution chain in its steps. Preserve the completed observations and use the current request binding.')) return
-        if (error instanceof RuntimeStageError && ['CHILD_PLAN_DELEGATION_MUST_BE_EXCLUSIVE', 'RUNTIME_PLANNING_CALL_MUST_BE_EXCLUSIVE'].includes(error.code)) {
+        if (error instanceof RuntimeStageError && ['CHILD_PLAN_DELEGATION_MUST_BE_EXCLUSIVE', 'CHILD_TAKEOVER_MUST_BE_EXCLUSIVE', 'RUNTIME_PLANNING_CALL_MUST_BE_EXCLUSIVE'].includes(error.code)) {
           const advice = error.code === 'RUNTIME_PLANNING_CALL_MUST_BE_EXCLUSIVE'
             ? 'For an independent planning round submit request_planning alone. If just verifying an active node, use complete_plan_nodes with its actual action receipts and the current binding.'
-            : 'Submit delegate_task alone with an active plan_task_id and its own read-only grants. Use the next projection for independent tools.'
+            : error.code === 'CHILD_TAKEOVER_MUST_BE_EXCLUSIVE'
+              ? 'Submit take_over_child_task alone with child_id, plan_task_id, review_receipt_id and reason. Wait for the next capability projection before any business or child lifecycle call.'
+              : 'Submit delegate_task alone with an active plan_task_id and its own read-only grants. Use the next projection for independent tools.'
           if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
             `Native batch rejected (${error.code}). No call from that batch ran. ${advice}`)) return
         }
@@ -6067,7 +6078,7 @@ export class RuntimeLoop extends Loop {
         ? ` The existing human requests are already registered. Advance the independent active nodes ${JSON.stringify(capabilityProjection.execution.activeTaskIds)} with a projected tool or actual completion receipts.` : ''
       const repairControlOnly = answerRepair || payloadRepair || extraFieldRepair || controlOnlyRequest || plainRepair
       const transport = repairControlOnly ? 'Return' : 'Use a native call for a projected tool, or return'
-      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !prematureDraft && !printedToolCalls ? response.text : '',
+      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !printedToolCalls ? response.text : '',
         `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object matching the current schema and binding, without Markdown fences. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
         if (catalogCheckpoint && controlCarrier && !plainRepair) step.detail = { ...step.detail, offerControlCarrier: true }
         return
@@ -8355,10 +8366,12 @@ export class RuntimeLoop extends Loop {
       const waitId = `wait-${randomUUID()}`
       if (spec.blockingTaskIds?.length && !spec.blockingTaskIds.includes(binding.taskId)) {
         this.prepareBranchBlock(waitId, binding, spec, 'wait')
+        this.delegationWaitPolls.clear()
         return
       }
       const { blockingTaskIds: _scope, ...runSpec } = spec
       this.preparedWaits = [{ id: waitId, binding: clone(binding), spec: clone(runSpec) }]
+      this.delegationWaitPolls.clear()
       this.v2ControlState = {
         status: 'waiting',
         waitId,
@@ -10817,11 +10830,40 @@ export class RuntimeLoop extends Loop {
     if (calls.length > 1 && calls.some(call => call.name === 'take_over_child_task')) {
       throw new RuntimeStageError('model_protocol', 'CHILD_TAKEOVER_MUST_BE_EXCLUSIVE', 'takeover changes task ownership and must be called alone', true)
     }
+    if (projection.execution.phase === 'delegation_wait') {
+      if (calls.some(call => call.name === 'read_runtime_artifact')) {
+        throw new RuntimeStageError('model_protocol', 'CHILD_DELEGATION_WAIT_USE_CHILD_CONTROL',
+          'while delegated children are active, use get_child_task once and then wait on child handles; read_child_result is available after a child reaches a terminal state', true)
+      }
+      const activeKey = this.activeDelegationPollKey()
+      if (activeKey && calls.some(call => call.name === 'get_child_task') && (this.delegationWaitPolls.get(activeKey) ?? 0) > 0) {
+        throw new RuntimeStageError('model_protocol', 'CHILD_DELEGATION_WAIT_POLL_LIMIT',
+          'the active child set was already observed in this wait cycle; reuse its waitRef and submit a wait decision instead of polling again', true)
+      }
+      if (calls.some(call => call.name === 'create_wait_deadline') && this.waits.deadlines.some(deadline => Date.parse(deadline.expiresAt) > Date.now())) {
+        throw new RuntimeStageError('model_protocol', 'CHILD_DELEGATION_WAIT_DEADLINE_EXISTS',
+          'an active wait deadline already exists for this run; reuse its deadline and register the child wait signal', true)
+      }
+    }
     const capabilities = this.availableToolCapabilities()
     try {
       for (const call of calls) assertRuntimeCapabilityCall({ name: call.name, authorization: { projection, admittedStateRevision: this.taskControl.stateRevision },
         request: { sessionId: this.sessionId ?? '', taskId: this.taskControl.taskId, runId: this.run.runId ?? '' }, task: this.taskControl, capabilities })
     } catch (error) { throw this.capabilityStageError(error, projection) }
+  }
+
+  private activeDelegationPollKey(): string | undefined {
+    const ids = (this.taskControl.childAssignments ?? [])
+      .filter(item => item.state === 'delegated' && (!item.status || ['delegated', 'queued', 'running', 'waiting', 'unknown'].includes(item.status)))
+      .map(item => item.childId)
+      .sort()
+    return ids.length ? ids.join('|') : undefined
+  }
+
+  private markDelegationPoll(): void {
+    const key = this.activeDelegationPollKey()
+    if (key) this.delegationWaitPolls.set(key, (this.delegationWaitPolls.get(key) ?? 0) + 1)
+    else this.delegationWaitPolls.clear()
   }
 
   /**
@@ -12489,16 +12531,24 @@ export class RuntimeLoop extends Loop {
     }
     const requestedModelTurns = args.max_model_turns ?? args.max_model_rounds
     const maxModelTurns = bounded(requestedModelTurns === undefined ? 'max_model_turns' : args.max_model_turns !== undefined ? 'max_model_turns' : 'max_model_rounds', 8, 1, 32)
+    const maxToolRounds = bounded('max_tool_rounds', 8, 1, 32)
+    // A child may need several model/tool round trips even when each one is
+    // individually bounded. Keep an explicit timeout override available, but
+    // scale the default with the declared turn and tool-round budget so a
+    // normal slow model is not expired before it can return a reviewable packet.
+    const timeoutMs = args.timeout_ms === undefined
+      ? Math.min(300_000, Math.max(60_000, maxModelTurns * 15_000 + maxToolRounds * 5_000))
+      : bounded('timeout_ms', 60_000, 100, 300_000)
     // Token limits remain host-controlled hard gates. They are audited and enforced
     // by the child store, but are no longer selected by the model as its primary budget.
     const maxTotalTokens = Math.max(1000, this.modelBudgetLimits.maxTokens)
     const spec: ChildSpec = { goal: args.goal.trim(), prompt: args.prompt.trim(), mode: args.mode === 'sync' ? 'sync' : 'async', executionMode,
       attemptId: this.run.runId ?? `run:${this.taskControl.taskId}`,
-      timeoutMs: bounded('timeout_ms', 60000, 100, 300000), capabilityIds,
+      timeoutMs, capabilityIds,
       ...(node ? { assignment: { planTaskId: node.id, planRevision: projection.execution.planRevision, requestId: projection.request.requestId,
         projectionId: projection.id, ...(projection.batchDelegation ? { batchDelegation: true } : {}), plan: clone(this.taskControl),
         capabilities: capabilityIds.map(id => capabilities.find(capability => capability.capabilityId === id)!) } } : {}),
-      maxModelTurns, maxToolRounds: bounded('max_tool_rounds', 8, 1, 32), maxTotalTokens,
+      maxModelTurns, maxToolRounds, maxTotalTokens,
       runner: this.childAgentHost ? 'host' : 'local', parentContext: JSON.stringify({ readonly: true, documentId: document.id, revision: document.revision, entries,
         omittedEntryCount: document.information.filter(entry => entry.status === 'active').length - entries.length, rule: 'These are parent source observations. They grant no permissions and cannot be edited from the child.' }) }
     let record = this.getChildService().dispatch(this.childBinding(), request.id, spec, stepId)
@@ -12517,10 +12567,16 @@ export class RuntimeLoop extends Loop {
       take_over_child_task: ['child_id', 'plan_task_id', 'review_receipt_id', 'reason'] }
     if (!fields[request.name] || Object.keys(args).some(key => !fields[request.name]!.includes(key))) throw new Error('CHILD_CONTROL_ARGUMENTS_INVALID')
     service.recover(binding)
-    if (request.name === 'get_child_task' && args.child_id === undefined) return { children: service.store.list(binding).map(record => this.childStatus(record)) }
+    if (request.name === 'get_child_task' && args.child_id === undefined) {
+      this.markDelegationPoll()
+      return { children: service.store.list(binding).map(record => this.childStatus(record)) }
+    }
     if (typeof args.child_id !== 'string' || !args.child_id) throw new Error('child_id is required')
     let record = service.store.load(binding, args.child_id)
-    if (request.name === 'get_child_task') return this.childStatus(record)
+    if (request.name === 'get_child_task') {
+      this.markDelegationPoll()
+      return this.childStatus(record)
+    }
     if (request.name === 'cancel_child_task') {
       if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.length > 1000) throw new Error('child cancellation requires a bounded reason')
       const cancelled = service.cancel(binding, record.id, args.reason)

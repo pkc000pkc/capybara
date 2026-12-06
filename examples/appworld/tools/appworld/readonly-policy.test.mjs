@@ -11,11 +11,13 @@ test('AppWorld readonly policy accepts documentation and read APIs', () => {
   assert.equal(readonlyPolicyError('print(apis.api_docs.show_api_doc(app_name="mail", api_name="list_threads"))'), undefined)
   assert.equal(readonlyPolicyError('print(apis.mail.list_threads(limit=10))'), undefined)
   assert.equal(readonlyPolicyError('items = apis.mail.search_messages(query="invoice")\nprint(items)'), undefined)
+  assert.equal(readonlyPolicyError('profile = apis.supervisor.show_profile()\npasswords = apis.supervisor.show_account_passwords()'), undefined)
+  assert.equal(readonlyPolicyError('login = apis.simple_note.login(username="user", password="secret")'), undefined)
 })
 
 test('AppWorld readonly policy rejects writes, completion and host escape paths', () => {
   assert.match(readonlyPolicyError('apis.mail.send_message(to="x")') ?? '', /mutating API/)
-  assert.match(readonlyPolicyError('apis.supervisor.complete_task()') ?? '', /unsafe syntax|host access/)
+  assert.match(readonlyPolicyError('apis.supervisor.complete_task()') ?? '', /Supervisor completion/)
   assert.match(readonlyPolicyError('import os\nprint(os.getcwd())') ?? '', /unsafe syntax|host access/)
   assert.match(readonlyPolicyError('apis.mail.archive_threads()') ?? '', /approved read API/)
 })

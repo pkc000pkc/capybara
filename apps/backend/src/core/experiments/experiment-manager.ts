@@ -46,6 +46,7 @@ export interface CreateExperimentInput {
   concurrency?: unknown
   repetitions?: unknown
   timeoutMs?: unknown
+  planningRequired?: unknown
   maxTotalTokens?: unknown
   keepWorkspaces?: unknown
   sampleIds?: unknown
@@ -238,6 +239,8 @@ export class ExperimentManager {
     const concurrency = boundedInteger(input.concurrency, 1, 1, 4, 'concurrency')
     const repetitions = boundedInteger(input.repetitions, 1, 1, 20, 'repetitions')
     const timeoutMs = boundedInteger(input.timeoutMs, DEFAULT_TIMEOUT_MS, 1_000, MAX_TIMEOUT_MS, 'timeoutMs')
+    const planningRequired = input.planningRequired === undefined ? undefined : input.planningRequired
+    if (planningRequired !== undefined && typeof planningRequired !== 'boolean') throw new Error('planningRequired must be a boolean')
     const maxTotalTokens = input.maxTotalTokens === undefined
       ? undefined
       : boundedInteger(input.maxTotalTokens, 1_000, 1_000, 4_000_000, 'maxTotalTokens')
@@ -287,6 +290,7 @@ export class ExperimentManager {
       keepWorkspaces,
       readonlyAssets,
       sampleIds: selected.map((record) => record.id),
+      ...(planningRequired === undefined ? {} : { planningRequired }),
       ...(maxTotalTokens === undefined ? {} : { maxTotalTokens }),
     }
     const cases: CreateExperimentCase[] = []
@@ -578,6 +582,7 @@ export class ExperimentManager {
     }
     const loop = new RuntimeLoop({
       ...this.runtimeLoopOptions,
+      ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,
       initialVariableOverrides: active.variableOverrides,

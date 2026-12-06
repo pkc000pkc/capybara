@@ -146,6 +146,8 @@ export interface ExperimentConfig {
   timeoutMs: number
   keepWorkspaces: boolean
   sampleIds: string[]
+  /** Require one independent planning round before the actor can execute tools. */
+  planningRequired?: boolean
   /** Optional per-case actor model token ceiling used by long-running benchmark jobs. */
   maxTotalTokens?: number
 }

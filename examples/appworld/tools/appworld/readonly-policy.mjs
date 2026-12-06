@@ -2,14 +2,16 @@ const blockedSyntax = [
   /(^|\n)\s*(?:from|import)\s+/m,
   /\b(?:exec|eval|compile|open|__import__)\s*\(/u,
   /\b(?:os|sys|subprocess|pathlib|shutil|socket|requests|httpx)\s*[.\[]/u,
-  /\bapis\.supervisor\s*\./u,
 ]
 
 const blockedMethodPrefixes = [
   'add', 'append', 'assign', 'book', 'cancel', 'complete', 'create', 'delete', 'disable',
-  'enable', 'invite', 'login', 'logout', 'mark', 'modify', 'pay', 'purchase', 'remove',
+  'enable', 'invite', 'logout', 'mark', 'modify', 'pay', 'purchase', 'remove',
   'send', 'set', 'transfer', 'update', 'write',
 ]
+
+const allowedSessionMethods = new Set(['authenticate', 'login'])
+const blockedSupervisorMethods = new Set(['complete_task'])
 
 const readMethodPrefixes = [
   'check', 'count', 'current', 'describe', 'fetch', 'find', 'get', 'has', 'is_', 'list',
@@ -25,7 +27,9 @@ export function readonlyPolicyError(code) {
   if (typeof code !== 'string' || !code.trim()) return 'code is required'
   if (blockedSyntax.some((pattern) => pattern.test(code))) return 'read-only AppWorld execution rejected unsafe syntax or host access'
   for (const { app, method } of methodCalls(code)) {
+    if (app === 'supervisor' && blockedSupervisorMethods.has(method)) return 'read-only AppWorld execution rejects Supervisor completion'
     if (app === 'api_docs' && readMethodPrefixes.some((prefix) => method.startsWith(prefix))) continue
+    if (allowedSessionMethods.has(method)) continue
     if (blockedMethodPrefixes.some((prefix) => method.startsWith(prefix))) return `read-only AppWorld execution rejected mutating API: ${app}.${method}`
     if (!readMethodPrefixes.some((prefix) => method.startsWith(prefix))) return `read-only AppWorld execution requires an approved read API: ${app}.${method}`
   }

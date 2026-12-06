@@ -157,12 +157,29 @@ function normalizeOrganizationSourceRefs(value: unknown): { value: unknown; warn
     if (!Array.isArray(collection)) continue
     output[collectionName] = collection.map((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item
-      const sourceRefs = (item as Record<string, unknown>).sourceRefs
-      if (!Array.isArray(sourceRefs) || !sourceRefs.every((ref) => typeof ref === 'string')) return item
-      const deduplicated = [...new Set(sourceRefs)]
-      if (deduplicated.length === sourceRefs.length) return item
-      warnings.push(`${collectionName}.sourceRefs`)
-      return { ...(item as Record<string, unknown>), sourceRefs: deduplicated }
+      const record = item as Record<string, unknown>
+      let normalized = record
+      const sourceRefs = record.sourceRefs
+      if (Array.isArray(sourceRefs) && sourceRefs.every((ref) => typeof ref === 'string')) {
+        const deduplicated = [...new Set(sourceRefs)]
+        if (deduplicated.length !== sourceRefs.length) {
+          warnings.push(`${collectionName}.sourceRefs`)
+          normalized = { ...normalized, sourceRefs: deduplicated }
+        }
+      }
+      // The classification schema requires projectAnchors so a project promotion
+      // can be checked by the host. Models occasionally omit the empty array for
+      // session or cache observations. Filling only this semantically neutral
+      // default keeps the observation usable while preserving the project gate.
+      const classification = normalized.classification
+      if (classification && typeof classification === 'object' && !Array.isArray(classification)) {
+        const classificationRecord = classification as Record<string, unknown>
+        if (classificationRecord.projectAnchors === undefined) {
+          warnings.push(`${collectionName}.classification.projectAnchors`)
+          normalized = { ...normalized, classification: { ...classificationRecord, projectAnchors: [] } }
+        }
+      }
+      return normalized
     })
   }
   return { value: output, warnings: [...new Set(warnings)] }
