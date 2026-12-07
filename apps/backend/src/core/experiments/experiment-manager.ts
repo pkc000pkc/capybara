@@ -580,8 +580,11 @@ export class ExperimentManager {
         Object.entries(active.variableOverrides).filter(([key]) => projectKeys.has(key)).map(([key, value]) => ({ key, value })),
       )
     }
+    // Headless experiments, including AppWorld, have nobody to answer a question.
+    // Keep this off here so a benchmark cannot wait at awaiting_user until timeout.
     const loop = new RuntimeLoop({
       ...this.runtimeLoopOptions,
+      humanInTheLoop: false,
       ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,

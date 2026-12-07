@@ -59,6 +59,7 @@ function usage() {
   Add --quota-safety-margin-tokens <n> to keep room for the active case to settle.
   Add --pass-at-1 to reject repetitions other than one before starting a fair run.
   Add --planning-required to require one independent planning round before tool execution.
+  Headless experiments, including AppWorld, disable human questions automatically.
   Add --max-total-tokens <n> to set a fixed per-case actor and organizer token ceiling.
   Add --resume-from-report <path> to run only cases cancelled by an earlier run.
 

@@ -34,8 +34,15 @@ export function renderReferencedOrganizerPrompt(schema: object, version: 2 | 3 |
 export function renderV2Prompt(role: V2PromptRole, data: Record<string, unknown>,
   options: { showMcpForm?: boolean; showMcpRecovery?: boolean; showWorkflowRecovery?: boolean; showDelegation?: boolean; showChildReview?: boolean;
     showFileReferences?: boolean; showUnresolvedFileLines?: boolean; showContextReferences?: boolean; showFileQuotes?: boolean;
-    showContextEditReceipts?: boolean; showPlannedDiffs?: boolean; showPlanExecution?: boolean; showPlanAmendment?: boolean; showSettledPlan?: boolean } = {}): string {
+    showContextEditReceipts?: boolean; showPlannedDiffs?: boolean;   showPlanExecution?: boolean; showPlanAmendment?: boolean; showSettledPlan?: boolean; showHumanInput?: boolean } = {}): string {
+  const showHumanInput = options.showHumanInput !== false
   const content = role === 'runtime' ? promptAssets[role].content.replace(
+    /^<!-- capybara:human-input -->\r?\n([\s\S]*?)^<!-- \/capybara:human-input -->\r?\n(?:\r?\n)?/gm,
+    (_match, text: string) => showHumanInput ? `${text}\n` : '',
+  ).replace(
+    /^<!-- capybara:autonomous -->\r?\n([\s\S]*?)^<!-- \/capybara:autonomous -->\r?\n(?:\r?\n)?/gm,
+    (_match, text: string) => showHumanInput ? '' : `${text}\n`,
+  ).replace(
     /^<!-- capybara:mcp-form -->\r?\n([\s\S]*?)^<!-- \/capybara:mcp-form -->\r?\n(?:\r?\n)?/m,
     (_match, text: string) => options.showMcpForm ? `${text}\n` : '',
   ).replace(
@@ -126,6 +133,7 @@ export interface RuntimePromptState {
   showNativeFileQuotes?: boolean
   showContextEditReceipts?: boolean
   showPlannedDiffs?: boolean
+  humanInTheLoop?: boolean
   allowedDecisions?: readonly RuntimeControlDecision[]
   hasCompletedActions?: boolean
   askUserTaskIds?: readonly string[]
@@ -159,6 +167,7 @@ export function buildV2RuntimePrompt(state: RuntimePromptState): string {
     showDelegation: state.showDelegation, showChildReview: state.showChildReview,
     showUnresolvedFileLines: state.showUnresolvedFileLines, showContextReferences: state.showContextReferences,
     showFileQuotes, showContextEditReceipts: state.showContextEditReceipts, showPlannedDiffs: state.showPlannedDiffs,
+    showHumanInput: state.humanInTheLoop !== false,
     showPlanExecution: Boolean(state.taskControl?.planning?.required || tasks.length),
     showPlanAmendment: tasks.length > 0 && (state.allowedDecisions?.includes('propose_plan') ?? true),
     showSettledPlan: state.allowedDecisions?.includes('finish') === true && tasks.length > 0
