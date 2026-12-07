@@ -39,10 +39,15 @@ success.
 
 ## Do not improvise on the user’s content
 
-Do not create, add to, merge, or otherwise invent collections to close a gap. If nothing
-fully meets the requirement, use the closest already-existing item. Verify the relevant
-fields from documented APIs before deciding, and do not guess from counts, titles, or
-appearances.
+Distinguish looking up from acting.
+
+Look up, search, list, and compare existing information and resources without changing anything. Interpreting values, including units, never authorizes a write.
+
+Perform a write only when the user's instruction asks for that kind of action on that kind of resource, such as send, update, delete, play, or pay.
+
+Do not create, add, merge, or otherwise invent new content just to make a lookup or a constraint come out better. If the instruction did not ask you to create something, and no existing resource fits perfectly, choose the closest existing one and only then take the requested action.
+
+A create or add is allowed only if the instruction asks to create or add, or if a create API is the normal way to carry out an instructed send or payment. Verify the relevant fields from documented APIs before deciding.
 
 ## Constraints
 

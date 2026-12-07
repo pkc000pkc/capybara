@@ -73,6 +73,63 @@ test('instructed replies, moves, and payments are allowed even when the API verb
   )?.blockedOperations, ['create_playlist', 'add_song_to_playlist'])
 })
 
+test('a lookup or constraint does not authorize creating, adding, or merging', () => {
+  const lookup = 'Look up the existing collections, compare their durations in minutes, and play the closest one.'
+  assert.deepEqual(appworldInstructionScopeBlock(lookup, code([
+    'apis.library.create_playlist(title="new")',
+    'apis.library.add_song_to_playlist(collection_id="new", item_id="chosen")',
+    'apis.library.merge_playlists(collection_ids=["left", "right"])',
+    'apis.library.append_item(collection_id="existing", item_id="chosen")',
+    'apis.library.insert_item(collection_id="existing", item_id="chosen")',
+  ].join('\n')))?.blockedOperations, [
+    'create_playlist',
+    'add_song_to_playlist',
+    'merge_playlists',
+    'append_item',
+    'insert_item',
+  ])
+  assert.equal(appworldInstructionScopeBlock(lookup, code('apis.player.play_music(collection_id="existing")')), undefined)
+
+  const sendExisting = 'Send the existing reply.'
+  assert.equal(appworldInstructionScopeBlock(sendExisting, code('apis.phone.send_text_message(text="ok")')), undefined)
+  assert.equal(appworldInstructionScopeBlock(sendExisting, code('apis.phone.create_message(text="ok")')), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(sendExisting, code([
+    'apis.library.create_playlist(title="new")',
+    'apis.library.add_song_to_playlist(collection_id="existing", item_id="chosen")',
+    'apis.library.merge_playlists(collection_ids=["left"])',
+  ].join('\n')))?.blockedOperations, ['create_playlist', 'add_song_to_playlist', 'merge_playlists'])
+
+  const updateExisting = 'Update the existing alarm.'
+  assert.equal(appworldInstructionScopeBlock(updateExisting, code('apis.clock.update_alarm(status="disabled")')), undefined)
+  assert.deepEqual(
+    appworldInstructionScopeBlock(updateExisting, code('apis.library.merge_playlists(collection_ids=["left"])'))?.blockedOperations,
+    ['merge_playlists'],
+  )
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Compare the existing files and use the closest one.',
+    toolName: 'write_file',
+    args: { file_name: 'notes.txt', content: 'new' },
+    sideEffects: 'workspace-write',
+  })?.blockedOperations, ['write_file'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Compare the existing files and use the closest one.',
+    toolName: 'merge_files',
+    args: { paths: ['a.txt', 'b.txt'] },
+    sideEffects: 'workspace-write',
+  })?.blockedOperations, ['merge_files'])
+})
+
+test('the runtime prompt and AppWorld skill state lookup versus act', () => {
+  const runtime = fs.readFileSync(new URL('../templates/system-prompts/v2/runtime.md', import.meta.url), 'utf8')
+  assert.match(runtime, /区分查找和行动/)
+  assert.match(runtime, /解释数值/)
+  assert.match(runtime, /不要为了让查找或约束更好满足而创建、添加、合并/)
+  const skill = fs.readFileSync(new URL('../../../examples/appworld/skills/solve-appworld-tasks/SKILL.md', import.meta.url), 'utf8')
+  assert.match(skill, /Distinguish looking up from acting/)
+  assert.match(skill, /Interpreting values, including units, never authorizes a write/)
+  assert.match(skill, /normal way to carry out an instructed send or payment/)
+})
+
 test('explicit create and add authorize only those families', () => {
   const createOnly = 'Create a collection for the chosen items.'
   assert.equal(appworldInstructionScopeBlock(createOnly, code('apis.library.create_playlist(title="new")')), undefined)

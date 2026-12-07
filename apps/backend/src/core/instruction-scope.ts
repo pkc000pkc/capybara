@@ -7,10 +7,12 @@ import { appworldMutationOperations } from '#core/runtime-semantic-ledger'
  *
  * The gate blocks improvisation, not an instructed change. Creating, adding,
  * appending, or merging new content is blocked unless the instruction asks for
- * that new content. Sending, updating, and deleting an existing resource are
- * allowed when the instruction already asks to act on it, even if the API verb
- * differs. A create call that only carries out an instructed reply or payment
- * is allowed. Reads, documentation, login, and task completion stay allowed.
+ * that new content, including when the model is only trying to satisfy a lookup
+ * or a constraint. Sending, updating, deleting, and playing an existing resource
+ * are allowed when the instruction already asks to act on it, even if the API
+ * verb differs. A create call that only carries out an instructed reply or
+ * payment is allowed. Reads, documentation, login, and task completion stay
+ * allowed. Choosing the closest existing match is left to the prompt.
  */
 type InventFamily = 'create' | 'add' | 'merge'
 type ChangeClass = 'send' | 'update' | 'delete' | 'like' | 'run' | 'install' | 'download'

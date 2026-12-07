@@ -195,7 +195,7 @@ export function appworldMutationOperations(value: unknown): string[] {
   if (!text) return []
   const matches = [...text.matchAll(/apis\.[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)]
     .map(match => match[1] ?? '')
-    .filter(operation => /^(?:create|add|update|delete|remove|send|like|comment|request|terminate|cancel)[A-Za-z0-9_]*$/i.test(operation))
+    .filter(operation => /^(?:create|append|insert|add|merge|update|delete|remove|send|like|comment|request|terminate|cancel)[A-Za-z0-9_]*$/i.test(operation))
   return [...new Set(matches.map(item => item.toLowerCase()))].slice(0, 32)
 }
 
