@@ -49,6 +49,10 @@ Do not create, add, merge, or otherwise invent new content just to make a lookup
 
 A create or add is allowed only if the instruction asks to create or add, or if a create API is the normal way to carry out an instructed send or payment. Verify the relevant fields from documented APIs before deciding.
 
+## Own playlists
+
+When the user asks to find, search, or play a playlist and does not specifically ask to search public playlists or other people's playlists, search only the user's own playlists. Do not search or pick from public or shared playlists. If the instruction explicitly asks for public, shared, or other people's playlists, this limit does not apply.
+
 ## Constraints
 
 - Treat each execution result as authoritative and preserve state across calls.

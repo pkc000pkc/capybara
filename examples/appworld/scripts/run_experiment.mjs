@@ -60,6 +60,7 @@ function usage() {
   Add --pass-at-1 to reject repetitions other than one before starting a fair run.
   Add --planning-required to require one independent planning round before tool execution.
   Headless experiments, including AppWorld, disable human questions automatically.
+  AppWorld runs also tell the model to search the user's own playlists unless the task asks for public or shared ones.
   Add --max-total-tokens <n> to set a fixed per-case actor and organizer token ceiling.
   Add --resume-from-report <path> to run only cases cancelled by an earlier run.
 

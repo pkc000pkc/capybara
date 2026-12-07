@@ -104,6 +104,18 @@ function boundedInteger(value: unknown, fallback: number, minimum: number, maxim
   return resolved
 }
 
+/** AppWorld projects declare this benchmark name on their experiment adapter. */
+export function isAppWorldProject(projectDir: string): boolean {
+  const manifestFile = path.join(path.resolve(projectDir), '.capybara', 'experiment-adapter.json')
+  if (!fs.existsSync(manifestFile)) return false
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { benchmark?: { name?: unknown } }
+    return manifest.benchmark?.name === 'appworld'
+  } catch {
+    return false
+  }
+}
+
 function hash(value: unknown): string {
   return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
 }
@@ -581,10 +593,12 @@ export class ExperimentManager {
       )
     }
     // Headless experiments, including AppWorld, have nobody to answer a question.
-    // Keep this off here so a benchmark cannot wait at awaiting_user until timeout.
+    // Keep human questions off so a benchmark cannot wait at awaiting_user until timeout.
+    // The own-playlist hint stays off unless this project is AppWorld.
     const loop = new RuntimeLoop({
       ...this.runtimeLoopOptions,
       humanInTheLoop: false,
+      ownPlaylistLibrary: isAppWorldProject(this.projectDir),
       ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,

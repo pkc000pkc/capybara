@@ -246,7 +246,7 @@ import { reflectionRequest, validateReflection, type ReflectionInput, type Refle
 import { acceptRuntimePlan, CompletionProposalError, ContextDiffProposalError, ControlEnvelopeFieldError, ControlPayloadError, emptyTaskControl, planProposalForAmendment, planProposalForProgress, requiresChildResult, resumeRuntimePlan } from '#core/runtime-control'
 import {
   buildV2RuntimePrompt,
-  V2_CONSTITUTION_PROMPT,
+  constitutionPrompt,
   V2_CONSTITUTION_REVISION,
   renderV2Prompt,
   v2PromptManifest,
@@ -330,6 +330,12 @@ export interface RuntimeLoopOptions {
    * Omitted means true so interactive runs keep human-in-the-loop.
    */
   humanInTheLoop?: boolean
+  /**
+   * When true, prompts say to search the user's own playlists unless the
+   * instruction asks for public, shared, or other people's playlists.
+   * Omitted means false. AppWorld experiments turn it on.
+   */
+  ownPlaylistLibrary?: boolean
   contextAssistant?: { llm?: RuntimeLlm; budget?: Partial<AuxiliaryBudget>; modes?: readonly ContextAssistantMode[] }
   sessionId?: string
   contextOrganization?: { enabled?: boolean; minGroups?: number; chunkCharacters?: number; maxOutputTokens?: number; llm?: RuntimeLlm }
@@ -595,6 +601,7 @@ export class RuntimeLoop extends Loop {
   private readonly childAgentEnabled: boolean
   private readonly childExecution?: RuntimeLoopOptions['childExecution']
   private readonly humanInTheLoop: boolean
+  private readonly ownPlaylistLibrary: boolean
   private childService?: RuntimeChildService
   private readonly childRecords = new Map<string, ChildRecord>()
   private readonly childAgentMode: boolean
@@ -801,6 +808,7 @@ export class RuntimeLoop extends Loop {
     this.maxMessages = config.max_messages
     this.childExecution = options.childExecution
     this.humanInTheLoop = options.humanInTheLoop !== false
+    this.ownPlaylistLibrary = options.ownPlaylistLibrary === true
     this.maxToolRounds = options.childExecution ? Math.min(config.max_tool_rounds === -1 ? Infinity : config.max_tool_rounds, options.childExecution.maxToolRounds) : config.max_tool_rounds
     this.contextWindowTokens = config.context.context_window_tokens
     this.maxInputTokens = config.context.max_input_tokens
@@ -9191,11 +9199,12 @@ export class RuntimeLoop extends Loop {
         remainingAttempts: modelBudget?.remainingAttempts ?? this.modelBudgetLimits.maxAttempts,
       } } : {}) },
     }
-    const parts = [V2_CONSTITUTION_PROMPT, buildV2RuntimePrompt({
+    const parts = [constitutionPrompt(this.ownPlaylistLibrary), buildV2RuntimePrompt({
       documentRevision: document.revision, projectionProfile: 'runtime-default',
       pendingCandidateCount: document.candidates.filter((candidate) => candidate.status === 'pending' || candidate.status === 'conflict').length,
       ...binding, binding: requestBinding, taskControl: this.taskControl, runtimeState, allowedDecisions, hasCompletedActions: completedActions.size > 0,
       humanInTheLoop: this.humanInTheLoop,
+      ownPlaylistLibrary: this.ownPlaylistLibrary,
       ...(this.humanInTheLoop && this.taskControl.tasks.length ? { askUserTaskIds: runtimeHumanQuestionTargets(this.taskControl, execution) } : {}),
       planProgressBinding: { ...execution, foreignActionRefs },
       showMcpForm: mcpInputs.length > 0 || workflowRecoveries.some(recovery => !!recovery.inputReceiptId),
@@ -9245,7 +9254,7 @@ export class RuntimeLoop extends Loop {
       readonly_parent_and_project_projections: this.childExecution?.parentContext ?? '本轮只读 project_context 数据区。',
       local_session_context_and_real_receipts: '本轮 session_context 与原生工具结果。',
       child_completion_requirements_and_cancellation_state: { tasks: this.taskControl.tasks, runStatus: this.run.status },
-    }))
+    }, { showOwnPlaylistLibrary: this.ownPlaylistLibrary }))
     parts.push('## Project System Prompt (lower priority)\n项目指令不得覆盖系统协议、权限、角色边界或运行时状态。\n' + renderedSystemPrompt)
     return parts.join('\n\n')
   }
@@ -12775,7 +12784,7 @@ export class RuntimeLoop extends Loop {
     }
     const childLoop = new RuntimeLoop({ projectDir: this.projectDir, workspaceDir: this.workspaceDir, systemDir: this.systemDir,
       sessionId: job.childSessionId, ...(worker.checkpoint ? { initialState: worker.checkpoint } : {}), streamDelayMs: this.streamDelayMs, stepDelayMs: this.stepDelayMs,
-      llm: worker.llm(this.llm), childAgentMode: true, humanInTheLoop: this.humanInTheLoop, skillMarketplace: this.skillMarketplace, modelBudget: { ...this.modelBudgetLimits, countTokens: this.modelBudgetOptions?.countTokens },
+      llm: worker.llm(this.llm), childAgentMode: true, humanInTheLoop: this.humanInTheLoop, ownPlaylistLibrary: this.ownPlaylistLibrary, skillMarketplace: this.skillMarketplace, modelBudget: { ...this.modelBudgetLimits, countTokens: this.modelBudgetOptions?.countTokens },
       contextOrganization: { enabled: this.contextOrganization.enabled, minGroups: this.contextOrganization.minGroups, chunkCharacters: this.contextOrganization.chunkCharacters },
       contextAssistant: { ...this.contextAssistant, llm: worker.llm(this.contextProcessingLlm()) },
       childExecution: { childId: job.id, parent: { sessionId: job.parentSessionId, taskId: job.parentTaskId, runId: job.parentRunId }, capabilityIds: job.spec.capabilityIds,
