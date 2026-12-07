@@ -130,6 +130,55 @@ test('the runtime prompt and AppWorld skill state lookup versus act', () => {
   assert.match(skill, /normal way to carry out an instructed send or payment/)
 })
 
+test('adding songs to a new named playlist authorizes creating that playlist', () => {
+  const instructions = [
+    'Add all spotify-recommended classical songs released in this year to a new "Spotify Recommended Songs" playlist.',
+    'Add all spotify-recommended R&B songs released in this or last year to a new "Spotify R&B Recommendations" playlist.',
+    'Add all spotify-recommended R&B songs released in this year to a new "R&B Recommendation" playlist.',
+  ]
+  for (const instruction of instructions) {
+    assert.equal(appworldInstructionScopeBlock(instruction, code([
+      'apis.library.create_playlist(title="named")',
+      'apis.library.add_song_to_playlist(collection_id="named", item_id="chosen")',
+    ].join('\n'))), undefined)
+    assert.deepEqual(
+      appworldInstructionScopeBlock(instruction, code('apis.notes.create_note(title="extra")'))?.blockedOperations,
+      ['create_note'],
+    )
+  }
+  assert.equal(appworldInstructionScopeBlock(
+    'Write a new note about the chosen songs.',
+    code('apis.notes.create_note(title="named")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Write a new note about the chosen songs.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+})
+
+test('new wording authorizes a create only when it names that new resource', () => {
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Add the chosen songs released in this year to the existing playlist. These are new recommendations.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+  assert.equal(appworldInstructionScopeBlock(
+    'Add the chosen songs released in this year to the existing playlist. These are new recommendations.',
+    code('apis.library.add_song_to_playlist(collection_id="existing", item_id="chosen")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Do not create a new playlist. Add the songs to the existing one.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+  assert.equal(appworldInstructionScopeBlock(
+    'Do not create a new playlist. Add the songs to the existing one.',
+    code('apis.library.add_song_to_playlist(collection_id="existing", item_id="chosen")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Add a new song to the existing playlist.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+})
+
 test('explicit create and add authorize only those families', () => {
   const createOnly = 'Create a collection for the chosen items.'
   assert.equal(appworldInstructionScopeBlock(createOnly, code('apis.library.create_playlist(title="new")')), undefined)

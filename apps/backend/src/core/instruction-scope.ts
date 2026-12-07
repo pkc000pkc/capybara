@@ -168,10 +168,42 @@ function operationAuthorized(instruction: string, operation: string): boolean {
   return mentions(instruction, [name])
 }
 
-/** New collections and items stay blocked. A create call that only sends or pays does not. */
+/**
+ * New collections and items stay blocked. A create call that only sends or pays
+ * does not. Asking for a new resource of the API's type, such as "a new playlist",
+ * authorizes that create call. The bare word "new" does not.
+ */
 function inventAuthorized(instruction: string, operation: string, family: InventFamily): boolean {
   if (mentions(instruction, INVENT_VERBS[family])) return true
+  if (family === 'create' && requestsNewResource(instruction, operation)) return true
   return family === 'create' && ACTION_CARRIERS.test(operation) && mentions(instruction, CHANGE_VERBS.send)
+}
+
+function createResourceName(operation: string): string | undefined {
+  if (!operation.startsWith('create_')) return undefined
+  const resource = operation.slice('create_'.length).split('_').filter(Boolean).at(-1)
+  if (!resource || resource.length < 3) return undefined
+  return resource
+}
+
+/** "a new playlist" or "a new \"name\" playlist" asks for that resource. "new recommendations" does not. */
+function requestsNewResource(instruction: string, operation: string): boolean {
+  const resource = createResourceName(operation)
+  if (!resource) return false
+  const text = instruction.normalize('NFKC').toLowerCase().replaceAll('’', "'")
+  const noun = `${resource.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}s?`
+  const patterns = [
+    new RegExp(`\\b(?:a|an)\\s+new\\s+(?:["“”'][^\\n"“”']{0,80}["“”']\\s+)?(?:[a-z0-9]+\\s+){0,2}${noun}\\b`, 'gu'),
+    new RegExp(`\\bnew\\s+${noun}\\b`, 'gu'),
+  ]
+  return patterns.some(pattern => {
+    for (const match of text.matchAll(pattern)) {
+      const index = match.index ?? 0
+      const prefix = text.slice(Math.max(0, index - 16), index)
+      if (!NEGATED_VERB.test(prefix) && !NEGATED_ZH.test(prefix)) return true
+    }
+    return false
+  })
 }
 
 function inventFamily(operation: string): InventFamily | undefined {
