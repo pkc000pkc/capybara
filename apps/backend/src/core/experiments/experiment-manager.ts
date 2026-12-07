@@ -34,6 +34,7 @@ import type {
 import { ProjectGitService } from '#core/project-git'
 import { createProjectLlmService } from '#core/project-llm'
 import { ProjectResources } from '#core/project-resources'
+import { DEFAULT_MODEL_BUDGET } from '#core/runtime-model-budget'
 import { RuntimeLoop, type RuntimeLlm, type RuntimeLoopOptions } from '#core/runtime-loop'
 import { providerQuotaSignal } from '#util/llm/openai-compatible'
 import type { ContextDocumentEngineState } from '#core/context-document-engine'
@@ -607,12 +608,15 @@ export class ExperimentManager {
       ...this.runtimeLoopOptions,
       humanInTheLoop: false,
       ownPlaylistLibrary: isAppWorldProject(this.projectDir),
-      ...(active.maxTotalTokens === undefined ? {} : {
+      // A larger experiment cap has to raise the runtime meter. A smaller cap,
+      // such as a training correction budget, stays on the shared token counter
+      // so one request is not rejected before it can report real usage.
+      ...(active.maxTotalTokens !== undefined && active.maxTotalTokens > DEFAULT_MODEL_BUDGET.maxTokens ? {
         modelBudget: {
           ...this.runtimeLoopOptions?.modelBudget,
           maxTokens: active.maxTotalTokens,
         },
-      }),
+      } : {}),
       ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,

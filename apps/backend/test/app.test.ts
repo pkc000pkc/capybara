@@ -78,16 +78,21 @@ class RuntimeClient {
   static async connect(url: string): Promise<RuntimeClient> {
     const socket = new WebSocket(url)
     const client = new RuntimeClient(socket)
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener('open', () => resolve(), { once: true })
-      socket.addEventListener(
-        'error',
-        () => reject(new Error('WebSocket connection failed')),
-        { once: true },
-      )
-    })
-    await client.waitFor('runtime.snapshot')
-    return client
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.addEventListener('open', () => resolve(), { once: true })
+        socket.addEventListener(
+          'error',
+          () => reject(new Error('WebSocket connection failed')),
+          { once: true },
+        )
+      })
+      await client.waitFor('runtime.snapshot')
+      return client
+    } catch (error) {
+      socket.close()
+      throw error
+    }
   }
 
   send<TType extends CommandType>(
@@ -3803,6 +3808,23 @@ test('runtime skills use progressive disclosure and controlled manual resources'
 
 test('model-loaded skill references and scripts reach subsequent model requests', async () => {
   const requests: LlmChatRequest[] = []
+  const sourceProject = path.resolve(process.env.CAPYBARA_TEST_PROJECT_DIR ?? 'test-project')
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-skill-flow-'))
+  fs.cpSync(sourceProject, projectDir, {
+    recursive: true,
+    filter: (source) => {
+      const relative = path.relative(sourceProject, source).replaceAll('\\', '/')
+      return relative !== '.capybara/secrets.json' && !relative.startsWith('.capybara/sessions.sqlite')
+    },
+  })
+  const configFile = path.join(projectDir, '.capybara', 'config.json')
+  const config = JSON.parse(fs.readFileSync(configFile, 'utf8')) as { context?: Record<string, unknown> }
+  config.context = {
+    ...(config.context ?? {}),
+    context_window_tokens: 32_000,
+    max_input_tokens: 28_000,
+  }
+  fs.writeFileSync(configFile, `${JSON.stringify(config, null, 2)}\n`)
   const calls = [
     { id: 'load-skill', name: 'load_resources', arguments: { ids: ['project-files'] } },
     { id: 'read-reference', name: 'read_skill_resource', arguments: { skill_id: 'project-files', path: 'references/safety.md' } },
@@ -3820,6 +3842,7 @@ test('model-loaded skill references and scripts reach subsequent model requests'
       raw: {},
     }
   })
+  try {
   await withRuntime(async (client) => {
     client.send('chat.message.send', {
       clientMessageId: 'skill-flow-user',
@@ -3850,7 +3873,10 @@ test('model-loaded skill references and scripts reach subsequent model requests'
     client.send('runtime.artifact.get', { artifactId: referenceArtifact.id })
     const original = await client.waitFor('runtime.artifact.content', event => event.payload.artifact.id === referenceArtifact.id, originalIndex)
     assert.match((original.payload.value as { result: { content: string } }).result.content, /# File Safety/)
-  }, { llm })
+  }, { projectDir, llm })
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
 })
 
 test('saving a loaded harness through Resources updates its j2 file and rendered context', async () => {

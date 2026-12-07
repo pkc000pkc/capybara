@@ -212,7 +212,7 @@ test('the actual request fits complete Skill blocks while the session preserves 
     assert.match(prompt, /SMALL_GUIDE_BODY[\s\S]*COMPLETE_SMALL_REFERENCE/)
     assert.doesNotMatch(prompt, /LARGE_GUIDE_START|LARGE_GUIDE_END|LARGE_REFERENCE_START|LARGE_REFERENCE_END/)
     assert.match(system, /# Session Context/)
-    assert.ok(JSON.stringify({ messages: request.messages, tools: request.tools }).length / 4 < 12_000)
+    assert.ok(JSON.stringify({ messages: request.messages, tools: request.tools }).length / 4 < 20_000)
     if (++round === 1) return call('read_skill_resource', 'read-large-guide', { skill_id: 'large-guide', path: 'SKILL.md' })
     if (round === 2) {
       const observed = JSON.parse(request.messages.find(message => message.toolCallId === 'read-large-guide')!.content)
@@ -229,7 +229,7 @@ test('the actual request fits complete Skill blocks while the session preserves 
     return reply(request, { decision: 'finish', userMessage: '已核对预算。', completionCheck: { taskId: binding(request).taskId,
       requiredActions: [], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '当前资料完整' } })
   }, { contextOrganization: { enabled: false } }, (root, config) => {
-    config.context = { ...(config.context as object), context_window_tokens: 16_000, max_input_tokens: 12_000 }
+    config.context = { ...(config.context as object), context_window_tokens: 24_000, max_input_tokens: 20_000 }
     config.skills = [addSkill(root, 'large-guide', largeBody), addSkill(root, 'small-guide', 'SMALL_GUIDE_BODY',
       { 'large.md': largeReference, 'small.md': 'COMPLETE_SMALL_REFERENCE' })]
   })
