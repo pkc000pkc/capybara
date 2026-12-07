@@ -43,12 +43,14 @@ test('HTTP report provider downloads only explicit HTTPS URLs into quarantine', 
 })
 
 test('Python local executor returns structured output, unknown executable, and timeout states', async () => {
-  const success = new PythonLocalAnalysisExecutor({ workspaceDir: 'C:\\workspace', scriptPath: 'C:\\workspace\\analysis.py', runProcess: async () => ({ stdout: JSON.stringify({ ticker: '000682', summary: 'ok', metrics: {}, recommendation: { disposition: 'for_review', stance: 'neutral', rationale: ['fixture'], risks: [], uncertainties: [] } }), stderr: '', exitCode: 0, timedOut: false }) })
+  const workspaceDir = path.join(os.tmpdir(), 'capybara-python-workspace')
+  const scriptPath = path.join(workspaceDir, 'analysis.py')
+  const success = new PythonLocalAnalysisExecutor({ workspaceDir, scriptPath, runProcess: async () => ({ stdout: JSON.stringify({ ticker: '000682', summary: 'ok', metrics: {}, recommendation: { disposition: 'for_review', stance: 'neutral', rationale: ['fixture'], risks: [], uncertainties: [] } }), stderr: '', exitCode: 0, timedOut: false }) })
   const result = await success.analyze({ ticker: '000682', marketData: {}, reports: {}, runId: 'run-1' })
   assert.equal(result.status, 'succeeded')
   assert.equal(result.value?.recommendation.disposition, 'for_review')
-  const unavailable = new PythonLocalAnalysisExecutor({ workspaceDir: 'C:\\workspace', scriptPath: 'C:\\workspace\\analysis.py', runProcess: async () => ({ stdout: '', stderr: 'spawn python ENOENT', exitCode: null, timedOut: false }) })
+  const unavailable = new PythonLocalAnalysisExecutor({ workspaceDir, scriptPath, runProcess: async () => ({ stdout: '', stderr: 'spawn python ENOENT', exitCode: null, timedOut: false }) })
   assert.equal((await unavailable.analyze({ ticker: '000682', marketData: {}, reports: {}, runId: 'run-2' })).status, 'unknown')
-  const timedOut = new PythonLocalAnalysisExecutor({ workspaceDir: 'C:\\workspace', scriptPath: 'C:\\workspace\\analysis.py', runProcess: async () => ({ stdout: '', stderr: '', exitCode: null, timedOut: true }), timeoutMs: 20 })
+  const timedOut = new PythonLocalAnalysisExecutor({ workspaceDir, scriptPath, runProcess: async () => ({ stdout: '', stderr: '', exitCode: null, timedOut: true }), timeoutMs: 20 })
   assert.equal((await timedOut.analyze({ ticker: '000682', marketData: {}, reports: {}, runId: 'run-3' })).status, 'unknown')
 })
