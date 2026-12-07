@@ -35,6 +35,7 @@ import { ProjectGitService } from '#core/project-git'
 import { createProjectLlmService } from '#core/project-llm'
 import { ProjectResources } from '#core/project-resources'
 import { RuntimeLoop, type RuntimeLlm, type RuntimeLoopOptions } from '#core/runtime-loop'
+import { providerQuotaSignal } from '#util/llm/openai-compatible'
 import type { ContextDocumentEngineState } from '#core/context-document-engine'
 import type { ChannelEvent, ClientCommand, RunState } from '#protocol/runtime-protocol'
 import type { JsonObject, JsonValue } from '#protocol/runtime-protocol'
@@ -173,6 +174,12 @@ function compatibilityIssues(left: ExperimentRunSummary, right: ExperimentRunSum
   if (left.config.repetitions !== right.config.repetitions) issues.push('repetitions')
   if (evaluatorKey(left) !== evaluatorKey(right)) issues.push('evaluator')
   return issues
+}
+
+function providerQuotaInterrupted(error: { code?: string; message?: string } | undefined): boolean {
+  if (!error) return false
+  if (error.code === 'RUNTIME_MODEL_BUDGET_EXHAUSTED' || error.code === 'TOKEN_BUDGET_EXHAUSTED') return false
+  return providerQuotaSignal(undefined, `${error.code ?? ''} ${error.message ?? ''}`)
 }
 
 function failure(error: unknown, code = 'EXPERIMENT_CASE_FAILED'): ExperimentFailure {
@@ -383,6 +390,7 @@ export class ExperimentManager {
       loops: new Set<RuntimeLoop>(),
       llm: this.providedLlm ?? this.projectLlm(),
       ...(contextLlm ? { contextLlm } : {}),
+      ...(run.config.maxTotalTokens === undefined ? {} : { maxTotalTokens: run.config.maxTotalTokens }),
     }
     this.active.set(id, active)
     active.done = Promise.resolve().then(() => this.executeRun(run, cases, active))
@@ -599,6 +607,12 @@ export class ExperimentManager {
       ...this.runtimeLoopOptions,
       humanInTheLoop: false,
       ownPlaylistLibrary: isAppWorldProject(this.projectDir),
+      ...(active.maxTotalTokens === undefined ? {} : {
+        modelBudget: {
+          ...this.runtimeLoopOptions?.modelBudget,
+          maxTokens: active.maxTotalTokens,
+        },
+      }),
       ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,
@@ -808,17 +822,20 @@ export class ExperimentManager {
         ...(adapter ? { adapter: { ...(adapterPrepare === undefined ? {} : { prepare: adapterPrepare }) } } : {}),
       }
       const runtimeUsage = usage(state.runUsage)
-      const adapterMayEvaluateRuntimeFailure = adapter?.evaluateOnRuntimeFailure === true && runState.status !== 'cancelled'
+      const quotaInterrupted = runState.status !== 'completed' && providerQuotaInterrupted(runState.failure)
+      const adapterMayEvaluateRuntimeFailure = adapter?.evaluateOnRuntimeFailure === true && runState.status !== 'cancelled' && !quotaInterrupted
       const shouldEvaluateWithAdapter = Boolean(adapter && (
         runState.status === 'completed' || adapterMayEvaluateRuntimeFailure
       ))
       if (runState.status !== 'completed' && !shouldEvaluateWithAdapter) {
-        const runtimeFailure = runState.failure
+        const runtimeFailure = quotaInterrupted
+          ? { code: 'PROVIDER_QUOTA_WAIT', message: runState.failure?.message ?? 'Provider quota window interrupted this sample before it completed.', phase: 'runtime' as const, retryable: true }
+          : runState.failure
           ? failure(runState.failure, runState.failure.code)
           : { code: runState.status === 'cancelled' ? 'EXPERIMENT_CANCELLED' : 'RUNTIME_FAILED', message: `runtime finished with status ${runState.status}`, phase: 'runtime' }
         await cleanupAdapter().catch(() => undefined)
         this.store.completeCase(item.id, {
-          status: runState.status === 'cancelled' ? 'cancelled' : 'error',
+          status: quotaInterrupted || runState.status === 'cancelled' ? 'cancelled' : 'error',
           actualAnswer,
           toolStatus: toolStatus(item.expectedTools, actualTools),
           actualTools,

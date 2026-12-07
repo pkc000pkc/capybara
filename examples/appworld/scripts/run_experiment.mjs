@@ -55,13 +55,15 @@ function usage() {
 
   Set CAPYBARA_RUNNER_TOKEN or add --token <token> when the local runner requires auth.
 
-  Add --quota-window-tokens <n> to stop before a provider token window is exhausted.
-  Add --quota-safety-margin-tokens <n> to keep room for the active case to settle.
+  Add --quota-window-tokens <n> to log when observed usage nears a provider window.
+  A 429 or quota response waits for Retry-After or a reset header, otherwise at least 15 minutes, then continues this same run.
+  The interrupted sample stays in that request and is not scored. Completed samples are not repeated.
+  Add --quota-safety-margin-tokens <n> to choose how much usage to leave before that log.
+  Add --max-total-tokens <n> to raise the per-case runtime model budget. Omitted keeps the 1000000 token default.
   Add --pass-at-1 to reject repetitions other than one before starting a fair run.
   Add --planning-required to require one independent planning round before tool execution.
   Headless experiments, including AppWorld, disable human questions automatically.
   AppWorld runs also tell the model to search the user's own playlists unless the task asks for public or shared ones.
-  Add --max-total-tokens <n> to set a fixed per-case actor and organizer token ceiling.
   Add --resume-from-report <path> to run only cases cancelled by an earlier run.
 
   Add --project-context <path> to validate the frozen project context against
@@ -284,20 +286,24 @@ async function main() {
         quotaGuard.triggerSampleId = quotaFailure.sampleId
         quotaGuard.triggerCode = quotaFailure.code
         quotaGuard.reason = 'provider_quota_failure_detected'
-        console.log(JSON.stringify({ quotaGuard: { ...quotaGuard, action: 'cancel_run' } }))
-        await request(projectUrl(options, `/api/experiments/${run.id}/cancel`), {
-          method: 'POST',
-          body: JSON.stringify({ reason: quotaGuard.reason }),
-        }, options.runnerToken)
+        console.log(JSON.stringify({
+          quotaGuard: {
+            ...quotaGuard,
+            action: 'continue_same_run',
+            message: 'A provider quota window interrupted a sample. The model client waits for recovery and retries that same request. This run is not cancelled, and completed samples are not repeated.',
+          },
+        }))
       } else if (!quotaStopRequested && quotaGuard.observedTokens >= quotaGuard.stopAtTokens) {
         quotaStopRequested = true
         quotaGuard.stoppedAtTokens = quotaGuard.observedTokens
         quotaGuard.reason = 'provider_token_window_safety_margin_reached'
-        console.log(JSON.stringify({ quotaGuard: { ...quotaGuard, action: 'cancel_run' } }))
-        await request(projectUrl(options, `/api/experiments/${run.id}/cancel`), {
-          method: 'POST',
-          body: JSON.stringify({ reason: quotaGuard.reason }),
-        }, options.runnerToken)
+        console.log(JSON.stringify({
+          quotaGuard: {
+            ...quotaGuard,
+            action: 'continue_same_run',
+            message: 'Observed usage reached the provider-window margin. Later quota responses wait for recovery inside the active request instead of stopping this run.',
+          },
+        }))
       }
     }
   }
