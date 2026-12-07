@@ -31,7 +31,7 @@ test('playing an existing collection does not authorize create, add, or queue as
   const failure = appworldInstructionScopeFailure(blocked!)
   assert.equal(failure.code, 'INSTRUCTION_SCOPE_GATE')
   assert.match(failure.message, /INSTRUCTION_SCOPE_GATE/)
-  assert.match(failure.message, /did not authorize/)
+  assert.match(failure.message, /did not ask/)
   assert.match(failure.message, /create_playlist/)
   assert.match(failure.message, /add_song_to_playlist/)
   assert.match(failure.message, /add_to_queue/)
@@ -48,6 +48,29 @@ test('an authorized play call, login, documentation, and complete_task stay allo
   ].join('\n'))
   assert.equal(appworldInstructionScopeBlock(playInstruction, allowed), undefined)
   assert.equal(appworldInstructionScopeBlock('', allowed), undefined)
+})
+
+test('instructed replies, moves, and payments are allowed even when the API verb differs', () => {
+  assert.equal(appworldInstructionScopeBlock(
+    'Reply to the message.',
+    code('apis.phone.send_text_message(text="on my way")'),
+  ), undefined)
+  assert.equal(appworldInstructionScopeBlock(
+    'Move the alarm to a later time and disable the other one.',
+    code('apis.clock.update_alarm(status="disabled")'),
+  ), undefined)
+  assert.equal(appworldInstructionScopeBlock(
+    'Mark the note as done.',
+    code('apis.notes.update_note(done=true)'),
+  ), undefined)
+  assert.equal(appworldInstructionScopeBlock(
+    'Send them the money back.',
+    code('apis.payments.create_transaction(amount=10)'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Start playing a playlist. If nothing fully matches, use the closest existing one.',
+    code('apis.library.create_playlist(title="new")\napis.library.add_song_to_playlist(collection_id="new", item_id="chosen")'),
+  )?.blockedOperations, ['create_playlist', 'add_song_to_playlist'])
 })
 
 test('explicit create and add authorize only those families', () => {
@@ -84,12 +107,9 @@ test('negated or incidental wording does not authorize a write family', () => {
   assert.equal(appworldInstructionScopeBlock(incidental, code('apis.player.play_music(collection_id="existing")')), undefined)
 })
 
-test('remove does not authorize delete, and an explicit like does not authorize create', () => {
+test('an instruction to remove or like an existing item authorizes that change, not a lookalike word', () => {
   assert.equal(appworldInstructionScopeBlock('Remove the existing item.', code('apis.library.remove_item(item_id="chosen")')), undefined)
-  assert.deepEqual(
-    appworldInstructionScopeBlock('Remove the existing item.', code('apis.library.delete_item(item_id="chosen")'))?.blockedOperations,
-    ['delete_item'],
-  )
+  assert.equal(appworldInstructionScopeBlock('Remove the existing item.', code('apis.library.delete_item(item_id="chosen")')), undefined)
   assert.equal(appworldInstructionScopeBlock('Like the existing item.', code('apis.library.like_item(item_id="chosen")')), undefined)
   assert.deepEqual(
     appworldInstructionScopeBlock('Play the likely existing collection.', code('apis.library.like_item(item_id="chosen")'))?.blockedOperations,
@@ -151,9 +171,9 @@ test('production writes are denied unless the user instruction authorizes that o
   assert.equal(instructionScopeBlock({
     instruction: 'Edit the existing file.', toolName: 'edit_file', args: { file_name: 'notes.txt', old_text: 'a', new_text: 'b' }, sideEffects: 'workspace-write',
   }), undefined)
-  assert.deepEqual(instructionScopeBlock({
+  assert.equal(instructionScopeBlock({
     instruction: 'Write the existing file.', toolName: 'edit_file', args: { file_name: 'notes.txt', old_text: 'a', new_text: 'b' }, sideEffects: 'workspace-write',
-  })?.blockedOperations, ['edit_file'])
+  }), undefined)
   assert.deepEqual(instructionScopeBlock({
     instruction: 'Do not write the file. Read it.', toolName: 'write_file', args: { file_name: 'notes.txt', content: 'new' }, sideEffects: 'workspace-write',
   })?.blockedOperations, ['write_file'])

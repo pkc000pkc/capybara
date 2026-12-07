@@ -2,63 +2,64 @@ import { appworldMutationOperations } from '#core/runtime-semantic-ledger'
 
 /**
  * Production instruction-scope gate.
- * The allowed text is the user task instruction stored on the run, or the parent
- * instruction passed into a child. A model plan or delegated prompt cannot widen it.
- * Resource mutations are denied unless that instruction explicitly requests the
- * same operation family. Reads, documentation, login, and task completion stay allowed.
+ * The allowed text is the user instruction stored on the run, or the parent
+ * instruction passed into a child. A model plan cannot widen it.
+ *
+ * The gate blocks improvisation, not an instructed change. Creating, adding,
+ * appending, or merging new content is blocked unless the instruction asks for
+ * that new content. Sending, updating, and deleting an existing resource are
+ * allowed when the instruction already asks to act on it, even if the API verb
+ * differs. A create call that only carries out an instructed reply or payment
+ * is allowed. Reads, documentation, login, and task completion stay allowed.
  */
-type MutationFamily = 'terminate' | 'comment' | 'request' | 'create' | 'update' | 'delete' | 'remove' | 'cancel' | 'send' | 'write' | 'merge' | 'like' | 'add' | 'run'
+type InventFamily = 'create' | 'add' | 'merge'
+type ChangeClass = 'send' | 'update' | 'delete' | 'like' | 'run' | 'install' | 'download'
 
-const FAMILY_OF_PREFIX: Array<[string, MutationFamily]> = [
-  ['terminate', 'terminate'],
-  ['comment', 'comment'],
-  ['request', 'request'],
+const INVENT_PREFIXES: Array<[string, InventFamily]> = [
   ['create', 'create'],
-  ['update', 'update'],
-  ['delete', 'delete'],
-  ['remove', 'remove'],
-  ['cancel', 'cancel'],
-  ['send', 'send'],
-  ['write', 'write'],
-  ['merge', 'merge'],
-  ['edit', 'update'],
-  ['like', 'like'],
+  ['append', 'add'],
+  ['insert', 'add'],
   ['add', 'add'],
-  ['run', 'run'],
+  ['merge', 'merge'],
 ]
 
-const FAMILY_VERBS: Record<MutationFamily, readonly string[]> = {
+const CHANGE_PREFIXES: Array<[string, ChangeClass]> = [
+  ['update', 'update'],
+  ['edit', 'update'],
+  ['write', 'update'],
+  ['modify', 'update'],
+  ['delete', 'delete'],
+  ['remove', 'delete'],
+  ['cancel', 'delete'],
+  ['send', 'send'],
+  ['like', 'like'],
+  ['run', 'run'],
+  ['download', 'download'],
+]
+
+/** Words that mean "make a new thing", not "act on one that already exists". */
+const INVENT_VERBS: Record<InventFamily, readonly string[]> = {
   create: ['create', 'creates', 'created', 'creating', '创建', '新建'],
   add: ['add', 'adds', 'added', 'adding', 'append', 'appends', 'appended', 'appending', 'insert', 'inserts', 'inserted', 'inserting', '添加', '新增'],
-  update: ['update', 'updates', 'updated', 'updating', 'edit', 'edits', 'edited', 'editing', 'modify', 'modifies', 'modified', 'modifying', 'rename', 'renames', 'renamed', 'renaming', '更新', '修改', '编辑'],
-  delete: ['delete', 'deletes', 'deleted', 'deleting', '删除'],
-  remove: ['remove', 'removes', 'removed', 'removing', '移除'],
-  send: ['send', 'sends', 'sent', 'sending', '发送'],
-  write: ['write', 'writes', 'wrote', 'writing', '写入', '编写'],
   merge: ['merge', 'merges', 'merged', 'merging', '合并'],
-  like: ['like', 'likes', 'liked', 'liking', 'favorite', 'favorites', 'favorited', 'favoriting', 'favourite', 'favourites', 'favourited', 'favouriting'],
-  comment: ['comment', 'comments', 'commented', 'commenting', '评论'],
-  request: ['request', 'requests', 'requested', 'requesting', '请求'],
-  terminate: ['terminate', 'terminates', 'terminated', 'terminating', '终止'],
-  cancel: ['cancel', 'cancels', 'canceled', 'cancelled', 'canceling', 'cancelling', '取消'],
+}
+
+/**
+ * Instruction wording that already asks for a change, grouped by the kind of
+ * existing-resource action it entails. API names do not have to use the same verb.
+ */
+const CHANGE_VERBS: Record<ChangeClass, readonly string[]> = {
+  send: ['send', 'sends', 'sent', 'sending', 'reply', 'replies', 'replied', 'replying', 'respond', 'responds', 'responded', 'responding', 'answer', 'answers', 'answered', 'return', 'returns', 'returned', 'returning', 'pay', 'pays', 'paid', 'paying', 'repay', 'refund', 'reimburse', 'transfer', 'transfers', 'transferred', 'message', 'text', 'email', '发送', '回复', '退回', '还款'],
+  update: ['update', 'updates', 'updated', 'updating', 'edit', 'edits', 'edited', 'editing', 'modify', 'modifies', 'modified', 'modifying', 'write', 'writes', 'wrote', 'writing', 'move', 'moves', 'moved', 'moving', 'disable', 'disables', 'disabled', 'disabling', 'enable', 'enables', 'enabled', 'enabling', 'mark', 'marks', 'marked', 'marking', 'done', 'fix', 'fixes', 'fixed', 'change', 'changes', 'changed', 'changing', 'set', 'sets', 'rename', 'renames', 'renamed', 'turn', 'turns', '更新', '修改', '编辑', '写入', '移动', '禁用', '完成'],
+  delete: ['delete', 'deletes', 'deleted', 'deleting', 'remove', 'removes', 'removed', 'removing', 'uninstall', 'uninstalls', 'uninstalling', 'cancel', 'cancels', 'canceled', 'cancelled', '删除', '移除', '取消'],
+  like: ['like', 'likes', 'liked', 'liking', 'favorite', 'favourite', 'favorited', 'favourited'],
   run: ['run', 'runs', 'ran', 'running', 'execute', 'executes', 'executed', 'executing', '运行', '执行'],
-}
-
-const TOOL_VERBS: Record<string, readonly string[]> = {
-  request_skill_install: ['install', 'installs', 'installing', '安装'],
-  request_skill_uninstall: ['uninstall', 'uninstalls', 'uninstalling', 'remove', 'removes', 'removed', 'removing', '删除', '移除'],
-}
-
-const ACTION_VERBS: Record<string, readonly string[]> = {
+  install: ['install', 'installs', 'installing', '安装'],
   download: ['download', 'downloads', 'downloading', '下载'],
-  click: ['click', 'clicks', 'clicked', 'clicking', '点击'],
-  input: ['input', 'inputs', '输入'],
-  select: ['select', 'selects', 'selected', 'selecting', '选择'],
-  start: ['start', 'starts', 'started', 'starting', '启动'],
-  stop: ['stop', 'stops', 'stopped', 'stopping', '停止'],
-  restart: ['restart', 'restarts', 'restarted', 'restarting', '重启'],
-  rollback: ['rollback', 'rollbacks', '回滚'],
 }
+
+/** create_* objects that carry out a reply or a payment, rather than a new collection. */
+const ACTION_CARRIERS = /(?:^|_)(?:message|text|email|mail|transaction|payment|transfer|invoice|refund)(?:_|$)/
 
 const ALWAYS_ALLOW = new Set([
   'read', 'show', 'list', 'get', 'search', 'find', 'fetch', 'describe', 'check', 'lookup', 'count',
@@ -74,6 +75,11 @@ const HOST_CONTROL_TOOLS = new Set([
   'verify_mcp_side_effect',
   'delegate_task',
 ])
+
+const TOOL_CLASS: Record<string, ChangeClass> = {
+  request_skill_install: 'install',
+  request_skill_uninstall: 'delete',
+}
 
 const NEGATED_VERB = /\b(?:do not|don't|dont|never|without|cannot|can't|cant|not)\b(?:\s+\w+){0,4}\s*$/u
 const NEGATED_ZH = /(?:不要|不能|不可|禁止|勿|别)\s*$/u
@@ -117,7 +123,7 @@ export function instructionScopeFailure(block: InstructionScopeBlock): {
   const names = block.blockedOperations.join(', ')
   return {
     code: 'INSTRUCTION_SCOPE_GATE',
-    message: `INSTRUCTION_SCOPE_GATE: The task instruction did not authorize these operations: ${names}. Choose an already-existing match instead of retrying this write.`,
+    message: `INSTRUCTION_SCOPE_GATE: The task instruction did not ask for these new-content operations: ${names}. Use an already-existing match instead of creating or adding content.`,
     details: { blockedOperations: [...block.blockedOperations] },
   }
 }
@@ -133,7 +139,7 @@ export function appworldInstructionScopeFailure(block: InstructionScopeBlock): R
 function resourceOperations(toolName: string, args: unknown): string[] {
   if (toolName === 'appworld_execute') return appworldMutationOperations(args)
   const operations: string[] = []
-  if (TOOL_VERBS[toolName] || familyOf(toolName)) operations.push(toolName)
+  if (TOOL_CLASS[toolName] || inventFamily(toolName) || changeClass(toolName)) operations.push(toolName)
   const action = topLevelAction(args)
   if (action && !ALWAYS_ALLOW.has(action)) operations.push(action)
   return [...new Set(operations)]
@@ -151,18 +157,27 @@ function topLevelAction(args: unknown): string | undefined {
 function operationAuthorized(instruction: string, operation: string): boolean {
   const name = operation.toLowerCase()
   if (ALWAYS_ALLOW.has(name) || /^(?:show|list|get|search|find|fetch|describe|check|lookup|count|read)_/.test(name)) return true
-  const toolVerbs = TOOL_VERBS[name]
-  if (toolVerbs) return mentions(instruction, toolVerbs)
-  const family = familyOf(name)
-  if (family) return mentions(instruction, FAMILY_VERBS[family])
-  const actionVerbs = ACTION_VERBS[name]
-  if (actionVerbs) return mentions(instruction, actionVerbs)
+  const toolClass = TOOL_CLASS[name]
+  if (toolClass) return mentions(instruction, CHANGE_VERBS[toolClass])
+  const invented = inventFamily(name)
+  if (invented) return inventAuthorized(instruction, name, invented)
+  const change = changeClass(name)
+  if (change) return mentions(instruction, CHANGE_VERBS[change])
   return mentions(instruction, [name])
 }
 
-function familyOf(operation: string): MutationFamily | undefined {
-  const name = operation.toLowerCase()
-  return FAMILY_OF_PREFIX.find(([prefix]) => name.startsWith(prefix))?.[1]
+/** New collections and items stay blocked. A create call that only sends or pays does not. */
+function inventAuthorized(instruction: string, operation: string, family: InventFamily): boolean {
+  if (mentions(instruction, INVENT_VERBS[family])) return true
+  return family === 'create' && ACTION_CARRIERS.test(operation) && mentions(instruction, CHANGE_VERBS.send)
+}
+
+function inventFamily(operation: string): InventFamily | undefined {
+  return INVENT_PREFIXES.find(([prefix]) => operation.startsWith(prefix))?.[1]
+}
+
+function changeClass(operation: string): ChangeClass | undefined {
+  return CHANGE_PREFIXES.find(([prefix]) => operation.startsWith(prefix))?.[1]
 }
 
 function mentions(instruction: string, verbs: readonly string[]): boolean {
