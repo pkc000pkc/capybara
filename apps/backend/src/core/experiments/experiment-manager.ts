@@ -34,7 +34,9 @@ import type {
 import { ProjectGitService } from '#core/project-git'
 import { createProjectLlmService } from '#core/project-llm'
 import { ProjectResources } from '#core/project-resources'
+import { DEFAULT_MODEL_BUDGET } from '#core/runtime-model-budget'
 import { RuntimeLoop, type RuntimeLlm, type RuntimeLoopOptions } from '#core/runtime-loop'
+import { providerQuotaSignal } from '#util/llm/openai-compatible'
 import type { ContextDocumentEngineState } from '#core/context-document-engine'
 import type { ChannelEvent, ClientCommand, RunState } from '#protocol/runtime-protocol'
 import type { JsonObject, JsonValue } from '#protocol/runtime-protocol'
@@ -104,6 +106,18 @@ function boundedInteger(value: unknown, fallback: number, minimum: number, maxim
   return resolved
 }
 
+/** AppWorld projects declare this benchmark name on their experiment adapter. */
+export function isAppWorldProject(projectDir: string): boolean {
+  const manifestFile = path.join(path.resolve(projectDir), '.capybara', 'experiment-adapter.json')
+  if (!fs.existsSync(manifestFile)) return false
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { benchmark?: { name?: unknown } }
+    return manifest.benchmark?.name === 'appworld'
+  } catch {
+    return false
+  }
+}
+
 function hash(value: unknown): string {
   return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex')
 }
@@ -161,6 +175,12 @@ function compatibilityIssues(left: ExperimentRunSummary, right: ExperimentRunSum
   if (left.config.repetitions !== right.config.repetitions) issues.push('repetitions')
   if (evaluatorKey(left) !== evaluatorKey(right)) issues.push('evaluator')
   return issues
+}
+
+function providerQuotaInterrupted(error: { code?: string; message?: string } | undefined): boolean {
+  if (!error) return false
+  if (error.code === 'RUNTIME_MODEL_BUDGET_EXHAUSTED' || error.code === 'TOKEN_BUDGET_EXHAUSTED') return false
+  return providerQuotaSignal(undefined, `${error.code ?? ''} ${error.message ?? ''}`)
 }
 
 function failure(error: unknown, code = 'EXPERIMENT_CASE_FAILED'): ExperimentFailure {
@@ -371,6 +391,7 @@ export class ExperimentManager {
       loops: new Set<RuntimeLoop>(),
       llm: this.providedLlm ?? this.projectLlm(),
       ...(contextLlm ? { contextLlm } : {}),
+      ...(run.config.maxTotalTokens === undefined ? {} : { maxTotalTokens: run.config.maxTotalTokens }),
     }
     this.active.set(id, active)
     active.done = Promise.resolve().then(() => this.executeRun(run, cases, active))
@@ -580,8 +601,22 @@ export class ExperimentManager {
         Object.entries(active.variableOverrides).filter(([key]) => projectKeys.has(key)).map(([key, value]) => ({ key, value })),
       )
     }
+    // Headless experiments, including AppWorld, have nobody to answer a question.
+    // Keep human questions off so a benchmark cannot wait at awaiting_user until timeout.
+    // The own-playlist hint stays off unless this project is AppWorld.
     const loop = new RuntimeLoop({
       ...this.runtimeLoopOptions,
+      humanInTheLoop: false,
+      ownPlaylistLibrary: isAppWorldProject(this.projectDir),
+      // A larger experiment cap has to raise the runtime meter. A smaller cap,
+      // such as a training correction budget, stays on the shared token counter
+      // so one request is not rejected before it can report real usage.
+      ...(active.maxTotalTokens !== undefined && active.maxTotalTokens > DEFAULT_MODEL_BUDGET.maxTokens ? {
+        modelBudget: {
+          ...this.runtimeLoopOptions?.modelBudget,
+          maxTokens: active.maxTotalTokens,
+        },
+      } : {}),
       ...(run.config.planningRequired === undefined ? {} : { planningRequired: run.config.planningRequired }),
       projectDir: workspaceDir,
       workspaceDir,
@@ -791,17 +826,20 @@ export class ExperimentManager {
         ...(adapter ? { adapter: { ...(adapterPrepare === undefined ? {} : { prepare: adapterPrepare }) } } : {}),
       }
       const runtimeUsage = usage(state.runUsage)
-      const adapterMayEvaluateRuntimeFailure = adapter?.evaluateOnRuntimeFailure === true && runState.status !== 'cancelled'
+      const quotaInterrupted = runState.status !== 'completed' && providerQuotaInterrupted(runState.failure)
+      const adapterMayEvaluateRuntimeFailure = adapter?.evaluateOnRuntimeFailure === true && runState.status !== 'cancelled' && !quotaInterrupted
       const shouldEvaluateWithAdapter = Boolean(adapter && (
         runState.status === 'completed' || adapterMayEvaluateRuntimeFailure
       ))
       if (runState.status !== 'completed' && !shouldEvaluateWithAdapter) {
-        const runtimeFailure = runState.failure
+        const runtimeFailure = quotaInterrupted
+          ? { code: 'PROVIDER_QUOTA_WAIT', message: runState.failure?.message ?? 'Provider quota window interrupted this sample before it completed.', phase: 'runtime' as const, retryable: true }
+          : runState.failure
           ? failure(runState.failure, runState.failure.code)
           : { code: runState.status === 'cancelled' ? 'EXPERIMENT_CANCELLED' : 'RUNTIME_FAILED', message: `runtime finished with status ${runState.status}`, phase: 'runtime' }
         await cleanupAdapter().catch(() => undefined)
         this.store.completeCase(item.id, {
-          status: runState.status === 'cancelled' ? 'cancelled' : 'error',
+          status: quotaInterrupted || runState.status === 'cancelled' ? 'cancelled' : 'error',
           actualAnswer,
           toolStatus: toolStatus(item.expectedTools, actualTools),
           actualTools,

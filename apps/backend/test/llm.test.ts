@@ -9,7 +9,7 @@ import {
   LlmToolArgumentsError,
   type LlmRetryNotification,
 } from '#util/llm'
-import { retryDelayMs, retryableLlmStatus } from '#util/llm/openai-compatible'
+import { quotaRecoveryDelayMs, retryDelayMs, retryableLlmStatus } from '#util/llm/openai-compatible'
 
 test('LLM service accepts explicit OpenAI-compatible configuration', () => {
   const service = createLlmService({
@@ -402,6 +402,61 @@ test('LLM retry policy covers transient client failures and caps equal-jitter ba
   assert.equal(retryDelayMs(9, 0), 90_000)
   assert.equal(retryDelayMs(9, 1), 180_000)
   assert.equal(retryDelayMs(10_000, 1), 180_000)
+})
+
+test('quota recovery uses the provider reset time and otherwise waits', () => {
+  const now = Date.parse('2026-12-07T00:00:00.000Z')
+  assert.deepEqual(quotaRecoveryDelayMs({ headers: { 'retry-after': '30' }, attempt: 1, now }), { delayMs: 30_000, source: 'retry-after' })
+  assert.deepEqual(quotaRecoveryDelayMs({ headers: { 'Retry-After': '0' }, attempt: 1, now }), { delayMs: 1_000, source: 'retry-after' })
+  assert.deepEqual(
+    quotaRecoveryDelayMs({ headers: { 'retry-after': 'Mon, 07 Dec 2026 01:00:00 GMT' }, attempt: 1, now }),
+    { delayMs: 60 * 60 * 1000, source: 'retry-after' },
+  )
+  assert.deepEqual(
+    quotaRecoveryDelayMs({ headers: { 'x-ratelimit-reset-tokens': String(Math.floor(now / 1000) + 120) }, attempt: 1, now }),
+    { delayMs: 120_000, source: 'reset-header' },
+  )
+  assert.deepEqual(quotaRecoveryDelayMs({ attempt: 1, now }), { delayMs: 15 * 60 * 1000, source: 'conservative' })
+  assert.deepEqual(quotaRecoveryDelayMs({ attempt: 3, now }), { delayMs: 60 * 60 * 1000, source: 'conservative' })
+  assert.equal(quotaRecoveryDelayMs({ headers: { 'retry-after': String(24 * 60 * 60) }, attempt: 1, now }).delayMs, 6 * 60 * 60 * 1000)
+})
+
+test('HTTP 429 waits for Retry-After and resumes the same request even when short retries are disabled', async () => {
+  let requestCount = 0
+  const retries: LlmRetryNotification[] = []
+  await withApi((_body, path, response) => {
+    assert.equal(path, '/v1/chat/completions')
+    requestCount += 1
+    if (requestCount === 1) {
+      response.statusCode = 429
+      response.statusMessage = 'Too Many Requests'
+      response.setHeader('retry-after', '1')
+      return { error: { message: 'Token window exhausted.' } }
+    }
+    return {
+      model: 'test-model',
+      choices: [{ finish_reason: 'stop', message: { content: 'continued' } }],
+    }
+  }, async (baseUrl) => {
+    const service = createLlmService({
+      provider: 'custom',
+      protocol: 'chat-completions',
+      baseUrl,
+      model: 'test-model',
+      maxRetries: 0,
+    })
+    const result = await service.chat({
+      messages: [{ role: 'user', content: 'continue' }],
+      onRetry: (notification) => retries.push(notification),
+    })
+    assert.equal(result.text, 'continued')
+  })
+  assert.equal(requestCount, 2)
+  const waiting = retries.filter((retry) => retry.phase === 'waiting')
+  assert.equal(waiting.length, 1)
+  assert.equal(waiting[0]?.delayMs, 1_000)
+  assert.match(waiting[0]?.reason ?? '', /provider quota window/)
+  assert.match(waiting[0]?.reason ?? '', /resuming the same request/)
 })
 
 test('Chat Completions retries HTTP 403 without a retry limit until the request succeeds', async () => {

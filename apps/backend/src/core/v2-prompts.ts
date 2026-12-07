@@ -30,12 +30,26 @@ export function renderReferencedOrganizerPrompt(schema: object, version: 2 | 3 |
     .replace('{{ referenced_output_schema }}', () => JSON.stringify(schema)).trim()
 }
 
+const ownPlaylistLibraryBlock = /^<!-- capybara:own-playlist-library -->\r?\n([\s\S]*?)^<!-- \/capybara:own-playlist-library -->\r?\n(?:\r?\n)?/gm
+
+/** Keep the AppWorld playlist hint out of a prompt unless that run asked for it. */
+export function withOwnPlaylistLibrary(content: string, show: boolean): string {
+  return content.replace(ownPlaylistLibraryBlock, (_match, text: string) => show ? `${text}\n` : '')
+}
+
 /** One pass substitution: inserted data is never parsed as a template. */
 export function renderV2Prompt(role: V2PromptRole, data: Record<string, unknown>,
   options: { showMcpForm?: boolean; showMcpRecovery?: boolean; showWorkflowRecovery?: boolean; showDelegation?: boolean; showChildReview?: boolean;
     showFileReferences?: boolean; showUnresolvedFileLines?: boolean; showContextReferences?: boolean; showFileQuotes?: boolean;
-    showContextEditReceipts?: boolean; showPlannedDiffs?: boolean; showPlanExecution?: boolean; showPlanAmendment?: boolean; showSettledPlan?: boolean } = {}): string {
-  const content = role === 'runtime' ? promptAssets[role].content.replace(
+    showContextEditReceipts?: boolean; showPlannedDiffs?: boolean;   showPlanExecution?: boolean; showPlanAmendment?: boolean; showSettledPlan?: boolean; showHumanInput?: boolean; showOwnPlaylistLibrary?: boolean } = {}): string {
+  const showHumanInput = options.showHumanInput !== false
+  const content = withOwnPlaylistLibrary(role === 'runtime' ? promptAssets[role].content.replace(
+    /^<!-- capybara:human-input -->\r?\n([\s\S]*?)^<!-- \/capybara:human-input -->\r?\n(?:\r?\n)?/gm,
+    (_match, text: string) => showHumanInput ? `${text}\n` : '',
+  ).replace(
+    /^<!-- capybara:autonomous -->\r?\n([\s\S]*?)^<!-- \/capybara:autonomous -->\r?\n(?:\r?\n)?/gm,
+    (_match, text: string) => showHumanInput ? '' : `${text}\n`,
+  ).replace(
     /^<!-- capybara:mcp-form -->\r?\n([\s\S]*?)^<!-- \/capybara:mcp-form -->\r?\n(?:\r?\n)?/m,
     (_match, text: string) => options.showMcpForm ? `${text}\n` : '',
   ).replace(
@@ -77,7 +91,7 @@ export function renderV2Prompt(role: V2PromptRole, data: Record<string, unknown>
   ).replace(
     /^<!-- capybara:plan-settled -->\r?\n([\s\S]*?)^<!-- \/capybara:plan-settled -->\r?\n(?:\r?\n)?/m,
     (_match, text: string) => options.showSettledPlan ? `${text}\n` : '',
-  ) : role === 'context-organizer' ? standardOrganizer : promptAssets[role].content
+  ) : role === 'context-organizer' ? standardOrganizer : promptAssets[role].content, options.showOwnPlaylistLibrary === true)
   // Do not spend context-window budget on a disabled optional projection. The
   // placeholder is kept in the reviewed template for the enabled root view,
   // but child and direct views without delegation should omit its line.
@@ -89,7 +103,10 @@ export function renderV2Prompt(role: V2PromptRole, data: Record<string, unknown>
 }
 
 export const V2_CONSTITUTION_REVISION = promptAssets.constitution.version
-export const V2_CONSTITUTION_PROMPT = promptAssets.constitution.content
+export function constitutionPrompt(showOwnPlaylistLibrary = false): string {
+  return withOwnPlaylistLibrary(promptAssets.constitution.content, showOwnPlaylistLibrary)
+}
+export const V2_CONSTITUTION_PROMPT = constitutionPrompt(false)
 export const V2_CANDIDATE_NORMALIZE_PROMPT = standardOrganizer
 export const V2_EVIDENCE_REVIEW_PROMPT = '候选与证据经运行时门禁审核；整理器保留各来源主张，不替主任务模型裁决。'
 export const V2_REFLECTION_PROMPT = promptAssets.reflection.content
@@ -126,6 +143,9 @@ export interface RuntimePromptState {
   showNativeFileQuotes?: boolean
   showContextEditReceipts?: boolean
   showPlannedDiffs?: boolean
+  humanInTheLoop?: boolean
+  /** AppWorld-only hint. Omitted or false leaves the playlist sentence out of the prompt. */
+  ownPlaylistLibrary?: boolean
   allowedDecisions?: readonly RuntimeControlDecision[]
   hasCompletedActions?: boolean
   askUserTaskIds?: readonly string[]
@@ -159,6 +179,8 @@ export function buildV2RuntimePrompt(state: RuntimePromptState): string {
     showDelegation: state.showDelegation, showChildReview: state.showChildReview,
     showUnresolvedFileLines: state.showUnresolvedFileLines, showContextReferences: state.showContextReferences,
     showFileQuotes, showContextEditReceipts: state.showContextEditReceipts, showPlannedDiffs: state.showPlannedDiffs,
+    showHumanInput: state.humanInTheLoop !== false,
+    showOwnPlaylistLibrary: state.ownPlaylistLibrary === true,
     showPlanExecution: Boolean(state.taskControl?.planning?.required || tasks.length),
     showPlanAmendment: tasks.length > 0 && (state.allowedDecisions?.includes('propose_plan') ?? true),
     showSettledPlan: state.allowedDecisions?.includes('finish') === true && tasks.length > 0

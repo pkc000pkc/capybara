@@ -47,7 +47,7 @@ function fixture(actor: (request: LlmChatRequest) => LlmChatResponse = ask, opti
   send('runtime.skills.attach', { skillId: 'authority-skill', baseRevision: loop.exportState().snapshot.skills.revision })
   return { root, loop, script, events, command, send, wait,
     grants(permissions: string[]) { const current = JSON.parse(fs.readFileSync(configFile, 'utf8')); current.tool_permissions = permissions; fs.writeFileSync(configFile, JSON.stringify(current)) },
-    start() { send('chat.message.send', { clientMessageId: `message-${++sequence}`, content: [{ type: 'text', text: '验证当前能力。' }], autoStart: true }) },
+    start() { send('chat.message.send', { clientMessageId: `message-${++sequence}`, content: [{ type: 'text', text: '运行脚本以验证当前能力。' }], autoStart: true }) },
     scriptCommand() { return command('runtime.skills.script.run', { skillId: 'authority-skill', path: 'scripts/write.mjs', argv: [], baseRevision: loop.exportState().snapshot.skills.revision }) },
     close() { loop.close(); fs.rmSync(root, { recursive: true, force: true }) },
   }

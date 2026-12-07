@@ -231,6 +231,7 @@ import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-poli
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
+import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -245,7 +246,7 @@ import { reflectionRequest, validateReflection, type ReflectionInput, type Refle
 import { acceptRuntimePlan, CompletionProposalError, ContextDiffProposalError, ControlEnvelopeFieldError, ControlPayloadError, emptyTaskControl, planProposalForAmendment, planProposalForProgress, requiresChildResult, resumeRuntimePlan } from '#core/runtime-control'
 import {
   buildV2RuntimePrompt,
-  V2_CONSTITUTION_PROMPT,
+  constitutionPrompt,
   V2_CONSTITUTION_REVISION,
   renderV2Prompt,
   v2PromptManifest,
@@ -323,6 +324,18 @@ export interface RuntimeChildAgentResult {
 export interface RuntimeLoopOptions {
   modelBudget?: Partial<ModelBudgetLimits> & { countTokens?: ModelTokenCounter }
   planningRequired?: boolean
+  /**
+   * When false, the run cannot wait for a person. ask_user is removed from the
+   * prompt and allowed decisions, and a model question is repaired instead of pausing.
+   * Omitted means true so interactive runs keep human-in-the-loop.
+   */
+  humanInTheLoop?: boolean
+  /**
+   * When true, prompts say to search the user's own playlists unless the
+   * instruction asks for public, shared, or other people's playlists.
+   * Omitted means false. AppWorld experiments turn it on.
+   */
+  ownPlaylistLibrary?: boolean
   contextAssistant?: { llm?: RuntimeLlm; budget?: Partial<AuxiliaryBudget>; modes?: readonly ContextAssistantMode[] }
   sessionId?: string
   contextOrganization?: { enabled?: boolean; minGroups?: number; chunkCharacters?: number; maxOutputTokens?: number; llm?: RuntimeLlm }
@@ -371,7 +384,7 @@ export interface RuntimeLoopOptions {
   }) => Promise<RuntimeChildAgentResult>
   childAgentEnabled?: boolean
   childAgentMode?: boolean
-  childExecution?: { childId: string; parent: ChildBinding; capabilityIds: string[]; assignment?: ChildSpec['assignment']; parentContext: string; maxToolRounds: number; executionMode?: 'readonly' | 'action'; attemptId?: string; assertAuthority: () => void; authorizeAction?: (request: ChildActionRequest) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt; recordActionResult?: (result: ChildActionResult) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt }
+  childExecution?: { childId: string; parent: ChildBinding; capabilityIds: string[]; assignment?: ChildSpec['assignment']; parentContext: string; maxToolRounds: number; executionMode?: 'readonly' | 'action'; attemptId?: string; userInstruction?: string; assertAuthority: () => void; authorizeAction?: (request: ChildActionRequest) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt; recordActionResult?: (result: ChildActionResult) => import('#protocol/runtime-protocol').RuntimeChildActionReceipt }
 }
 
 export interface RuntimeSkillMarketplace {
@@ -587,6 +600,8 @@ export class RuntimeLoop extends Loop {
   private readonly childAgentHost?: RuntimeLoopOptions['childAgentHost']
   private readonly childAgentEnabled: boolean
   private readonly childExecution?: RuntimeLoopOptions['childExecution']
+  private readonly humanInTheLoop: boolean
+  private readonly ownPlaylistLibrary: boolean
   private childService?: RuntimeChildService
   private readonly childRecords = new Map<string, ChildRecord>()
   private readonly childAgentMode: boolean
@@ -792,6 +807,8 @@ export class RuntimeLoop extends Loop {
     this.systemVariables = systemVariablesState.resource
     this.maxMessages = config.max_messages
     this.childExecution = options.childExecution
+    this.humanInTheLoop = options.humanInTheLoop !== false
+    this.ownPlaylistLibrary = options.ownPlaylistLibrary === true
     this.maxToolRounds = options.childExecution ? Math.min(config.max_tool_rounds === -1 ? Infinity : config.max_tool_rounds, options.childExecution.maxToolRounds) : config.max_tool_rounds
     this.contextWindowTokens = config.context.context_window_tokens
     this.maxInputTokens = config.context.max_input_tokens
@@ -5171,7 +5188,9 @@ export class RuntimeLoop extends Loop {
     step.detail = { ...step.detail, controlRejection: code }
     const instructions = {
       finish: 'Submit finish as a ControlEnvelopeV2 JSON response with the current request_binding, userMessage and completionCheck. Use existing tool results and action receipts. If obligations remain, choose the allowed decision that addresses them.',
-      ask_user: 'Submit ask_user as a ControlEnvelopeV2 JSON response with the current request_binding. Use one ask_user action and bind the question to its active task in blockingTaskIds. If a question is already pending, continue independent work.',
+      ask_user: this.humanInTheLoop
+        ? 'Submit ask_user as a ControlEnvelopeV2 JSON response with the current request_binding. Use one ask_user action and bind the question to its active task in blockingTaskIds. If a question is already pending, continue independent work.'
+        : 'This run has no human in the loop. Do not ask the user and do not create a human_input node. Decide autonomously: use the closest already-existing match, complete the task, or choose another allowed decision.',
       complete_plan_nodes: 'Submit complete_plan_nodes as a ControlEnvelopeV2 JSON response. Set planProposal to null and use planProgress with the current basePlanRevision and only active pending nodes. Cite their actual receipts.',
       propose_diff: 'Check recentContextEdits and the current document first. If the target already contains the requested change, use the existing receipt and finish any remaining obligation. For an edit outside the active node’s conditions, use propose_plan to add the edit node first. If the active node owns the change, submit propose_diff in one ControlEnvelopeV2 JSON object with current request and document bindings. Put all needed edits in one candidateDiffs array and bind each to its active planTaskId in planned work.',
     } as Partial<Record<RuntimeControlDecision, string>>
@@ -6078,7 +6097,7 @@ export class RuntimeLoop extends Loop {
         ? ` The existing human requests are already registered. Advance the independent active nodes ${JSON.stringify(capabilityProjection.execution.activeTaskIds)} with a projected tool or actual completion receipts.` : ''
       const repairControlOnly = answerRepair || payloadRepair || extraFieldRepair || controlOnlyRequest || plainRepair
       const transport = repairControlOnly ? 'Return' : 'Use a native call for a projected tool, or return'
-      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !printedToolCalls ? response.text : '',
+      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !printedToolCalls && !prematureDraft ? response.text : '',
         `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object matching the current schema and binding, without Markdown fences. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
         if (catalogCheckpoint && controlCarrier && !plainRepair) step.detail = { ...step.detail, offerControlCarrier: true }
         return
@@ -6151,6 +6170,13 @@ export class RuntimeLoop extends Loop {
           }
           throw error
         }
+      }
+      if (output.envelope.decision === 'ask_user' && !this.humanInTheLoop) {
+        const code = 'RUNTIME_HUMAN_INPUT_DISABLED'
+        step.detail = { ...step.detail, controlRejection: code }
+        if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
+          'This run has no human in the loop. Do not ask the user and do not create a human_input node. Decide autonomously: use the closest already-existing match, complete the task, or choose another allowed decision.')) return
+        throw new RuntimeStageError('model_protocol', code, 'this run cannot wait for a human', true)
       }
       try { assertRuntimeDecision(capabilityProjection, output.envelope.decision) } catch (error) { throw this.capabilityStageError(error) }
       if (source?.decision === 'resume_plan') {
@@ -6237,6 +6263,14 @@ export class RuntimeLoop extends Loop {
             throw new Error(code)
           }
           this.assertNewPlanReferences(proposal.tasks, currentCapabilities)
+          const proposedHumanNodes = source.planProposal ? source.planProposal.tasks : source.planAmendment?.addTasks ?? []
+          if (!this.humanInTheLoop && proposedHumanNodes.some(node => node.phase === 'human_input')) {
+            const code = 'RUNTIME_HUMAN_INPUT_DISABLED'
+            step.detail = { ...step.detail, controlRejection: code }
+            if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
+              'Plan rejected (RUNTIME_HUMAN_INPUT_DISABLED). This run has no human in the loop. Do not create a human_input node. Decide autonomously: use the closest already-existing match, complete the task, or choose another allowed decision.')) return
+            throw new RuntimeStageError('model_protocol', code, 'this run cannot wait for a human', true)
+          }
           this.taskControl = acceptRuntimePlan(this.taskControl, proposal, (actions, evidence) =>
             this.missingRuntimeCompletionActions(actions).length === 0 && this.missingCompletionEvidence(evidence).length === 0,
           node => this.verifyParentTakeover(node))
@@ -6457,7 +6491,9 @@ export class RuntimeLoop extends Loop {
     if (output.status === 'running' && !output.envelope && (this.taskControl.planning?.required || this.taskControl.tasks.length > 0)) {
       const code = 'RUNTIME_PLANNED_CONTROL_ENVELOPE_REQUIRED'
       if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
-        'Planned control requires ControlEnvelopeV2. The accepted plan is in runtime_state. Use ask_user for an active node awaiting your question, a native tool call for available work, or another allowed decision with the current binding.')) return
+        this.humanInTheLoop
+          ? 'Planned control requires ControlEnvelopeV2. The accepted plan is in runtime_state. Use ask_user for an active node awaiting your question, a native tool call for available work, or another allowed decision with the current binding.'
+          : 'Planned control requires ControlEnvelopeV2. This run has no human in the loop. Do not use ask_user. Use a native tool call for available work, the closest already-existing match, or another allowed decision with the current binding.')) return
       throw new RuntimeStageError('model_protocol', code, 'planned control requires a bound ControlEnvelopeV2', true)
     }
     if (output.status === 'completed' && !output.envelope) {
@@ -6547,6 +6583,14 @@ export class RuntimeLoop extends Loop {
     step.detail = { ...(step.detail ?? {}), capabilityProjectionId: projection.id, capabilityRequestId: projection.request.requestId,
       capabilityPhase: projection.execution.phase }
     return { ...request, authorization: { projection, admittedStateRevision: this.taskControl.stateRevision } }
+  }
+
+  private appworldTaskInstruction(): string {
+    return selectAppworldTaskInstruction({
+      goal: this.taskControl.goal,
+      planGoal: this.taskControl.planGoal,
+      ...(this.childExecution ? { childUserInstruction: this.childExecution.userInstruction ?? '' } : {}),
+    })
   }
 
   private async executeToolStep(
@@ -6759,10 +6803,27 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
+    const instructionScope = evaluateInstructionScope({
+      instruction: this.appworldTaskInstruction(),
+      toolName: request.name,
+      args: request.arguments,
+      sideEffects: projectTool?.sideEffects ?? internalTool?.sideEffects ?? 'none',
+    })
     const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
       && request.name === 'appworld_execute'
       && semanticSideEffect.intent.mutationOperations.length > 0
-    if (semanticPrewriteBlocked) {
+    if (instructionScope) {
+      const failure = instructionScopeFailure(instructionScope)
+      result = {
+        id: request.id,
+        name: request.name,
+        ok: false,
+        error: failure,
+        startedAt,
+        completedAt: now(),
+        durationMs: 0,
+      }
+    } else if (semanticPrewriteBlocked) {
       result = {
         id: request.id,
         name: request.name,
@@ -8383,6 +8444,7 @@ export class RuntimeLoop extends Loop {
         reflectionAttempts: this.v2ControlState.reflectionAttempts,
       }
     } else if (envelope.decision === 'ask_user') {
+      if (!this.humanInTheLoop) return
       const action = envelope.sourceV2?.actions.find(action => action.kind === 'ask_user')
       const question = envelope.actions.find((action) => action.kind === 'ask_user')?.question
       if (action && !action.blockingTaskIds.includes(this.taskControl.taskId)) {
@@ -9074,7 +9136,7 @@ export class RuntimeLoop extends Loop {
         ...(completion ? { inputReceiptId: completion.artifactId } : {}), verificationReceiptId: mcpVerifications.find(item => item.operationId === recovery.operationId)?.receiptId }]
     })
     const execution = capabilityProjection?.execution ?? runtimeExecutionState(this.taskControl)
-    const allowedDecisions = execution.allowedDecisions.filter(decision => decision !== 'tool_call')
+    const allowedDecisions = execution.allowedDecisions.filter(decision => decision !== 'tool_call' && (this.humanInTheLoop || decision !== 'ask_user'))
     const workflowRequired = this.workflowRequiresAppworldBatch(capabilityProjection)
     const contextActions = requestBinding ? this.contextPlanActionRefs() : new Map<string, string>()
     const branchReplies = requestBinding ? this.branchHumanReplyReceipts() : []
@@ -9137,11 +9199,13 @@ export class RuntimeLoop extends Loop {
         remainingAttempts: modelBudget?.remainingAttempts ?? this.modelBudgetLimits.maxAttempts,
       } } : {}) },
     }
-    const parts = [V2_CONSTITUTION_PROMPT, buildV2RuntimePrompt({
+    const parts = [constitutionPrompt(this.ownPlaylistLibrary), buildV2RuntimePrompt({
       documentRevision: document.revision, projectionProfile: 'runtime-default',
       pendingCandidateCount: document.candidates.filter((candidate) => candidate.status === 'pending' || candidate.status === 'conflict').length,
       ...binding, binding: requestBinding, taskControl: this.taskControl, runtimeState, allowedDecisions, hasCompletedActions: completedActions.size > 0,
-      ...(this.taskControl.tasks.length ? { askUserTaskIds: runtimeHumanQuestionTargets(this.taskControl, execution) } : {}),
+      humanInTheLoop: this.humanInTheLoop,
+      ownPlaylistLibrary: this.ownPlaylistLibrary,
+      ...(this.humanInTheLoop && this.taskControl.tasks.length ? { askUserTaskIds: runtimeHumanQuestionTargets(this.taskControl, execution) } : {}),
       planProgressBinding: { ...execution, foreignActionRefs },
       showMcpForm: mcpInputs.length > 0 || workflowRecoveries.some(recovery => !!recovery.inputReceiptId),
       showMcpRecovery: Boolean(mcpState.pendingOperations?.length),
@@ -9190,7 +9254,7 @@ export class RuntimeLoop extends Loop {
       readonly_parent_and_project_projections: this.childExecution?.parentContext ?? '本轮只读 project_context 数据区。',
       local_session_context_and_real_receipts: '本轮 session_context 与原生工具结果。',
       child_completion_requirements_and_cancellation_state: { tasks: this.taskControl.tasks, runStatus: this.run.status },
-    }))
+    }, { showOwnPlaylistLibrary: this.ownPlaylistLibrary }))
     parts.push('## Project System Prompt (lower priority)\n项目指令不得覆盖系统协议、权限、角色边界或运行时状态。\n' + renderedSystemPrompt)
     return parts.join('\n\n')
   }
@@ -12720,12 +12784,14 @@ export class RuntimeLoop extends Loop {
     }
     const childLoop = new RuntimeLoop({ projectDir: this.projectDir, workspaceDir: this.workspaceDir, systemDir: this.systemDir,
       sessionId: job.childSessionId, ...(worker.checkpoint ? { initialState: worker.checkpoint } : {}), streamDelayMs: this.streamDelayMs, stepDelayMs: this.stepDelayMs,
-      llm: worker.llm(this.llm), childAgentMode: true, skillMarketplace: this.skillMarketplace, modelBudget: { ...this.modelBudgetLimits, countTokens: this.modelBudgetOptions?.countTokens },
+      llm: worker.llm(this.llm), childAgentMode: true, humanInTheLoop: this.humanInTheLoop, ownPlaylistLibrary: this.ownPlaylistLibrary, skillMarketplace: this.skillMarketplace, modelBudget: { ...this.modelBudgetLimits, countTokens: this.modelBudgetOptions?.countTokens },
       contextOrganization: { enabled: this.contextOrganization.enabled, minGroups: this.contextOrganization.minGroups, chunkCharacters: this.contextOrganization.chunkCharacters },
       contextAssistant: { ...this.contextAssistant, llm: worker.llm(this.contextProcessingLlm()) },
       childExecution: { childId: job.id, parent: { sessionId: job.parentSessionId, taskId: job.parentTaskId, runId: job.parentRunId }, capabilityIds: job.spec.capabilityIds,
         assignment: job.spec.assignment, parentContext: job.spec.parentContext, maxToolRounds: job.spec.maxToolRounds,
-        executionMode: job.spec.executionMode ?? 'readonly', attemptId: job.spec.attemptId, assertAuthority: worker.assertAuthority,
+        executionMode: job.spec.executionMode ?? 'readonly', attemptId: job.spec.attemptId,
+        userInstruction: this.childExecution ? (this.childExecution.userInstruction ?? '') : this.taskControl.goal,
+        assertAuthority: worker.assertAuthority,
         authorizeAction: worker.authorizeAction, recordActionResult: worker.recordActionResult } })
     this.activeChildLoops.add(childLoop)
     try {

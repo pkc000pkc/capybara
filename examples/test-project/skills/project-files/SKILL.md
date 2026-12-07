@@ -30,6 +30,10 @@ Inspect and change only files inside the selected project workspace.
 - Use `project-files:write_file` only when the task authorizes a change.
 - Use `project-files:delete_file` only when the task explicitly requires deletion.
 
+## Do not improvise
+
+Do not write, edit, delete, merge, or invent file content unless the task instruction asked for that operation. If nothing fully meets the requirement, use the closest already-existing file.
+
 ## Bundled Resources
 
 - Run `scripts/inventory.mjs` when a deterministic recursive inventory is more efficient than repeated directory calls. Pass the workspace with `--root` and keep `--path` relative to it.

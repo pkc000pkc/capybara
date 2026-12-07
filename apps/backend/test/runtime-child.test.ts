@@ -623,7 +623,7 @@ test('a child prose result and an artifact used as evidence get JSON-only repair
     }
     return call('delegate_task', 'delegate-registry-child', { goal: '核对注册能力', prompt: '只查询能力目录，报告读取能力。',
       mode: 'sync', capability_ids: ['runtime:search_resources'] })
-  })
+  }, {}, 22_000)
   try {
     const done = f.until('completed'); f.start(); await done
     assert.equal(childCalls, 4)

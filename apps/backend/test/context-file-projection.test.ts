@@ -411,7 +411,7 @@ test('partial file views survive reopening and restore the complete group when a
   const noise = `无关的${'值班室茶杯、柜门、摆设和窗帘清单'.repeat(10)}已登记。`
   const files = { 'first.txt': [first, noise, unresolved], 'second.txt': [second + unresolved, noise], 'old.txt': [noise, noise] }
   for (const [name, lines] of Object.entries(files)) fs.writeFileSync(path.join(projectDir, name), lines.join('\n'))
-  new ProjectResources(projectDir).saveSettings({ context_organization_version: 4 })
+  new ProjectResources(projectDir).saveSettings({ context_organization_version: 4, context: { context_window_tokens: 32_000, max_input_tokens: 28_000 } })
   const requests: LlmChatRequest[] = []
   const config: RuntimeLlm['getConfig'] = () => ({ provider: 'custom', protocol: 'responses', model: 'test',
     baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 })
@@ -473,6 +473,13 @@ test('partial file views survive reopening and restore the complete group when a
     const sourceReader: RuntimeLlm = { getConfig: config, async chat(request) {
       assert.equal(payload(request, 'old.txt').result.projection, 'unresolved_lines')
       assert.deepEqual(locations(request), expectedLocations)
+      if (!request.tools?.some(tool => tool.name === 'read_runtime_artifact')) {
+        const binding = JSON.parse(request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+        const envelope: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'continue',
+          reasoningNextStep: '需要补读归档原文件的逐字行。', userMessage: '', actions: [], planProposal: null,
+          candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
+        return { ...ready, text: JSON.stringify(envelope) }
+      }
       if (++pages === 1) return { ...ready, text: '', toolCalls: [
         { id: 'read-original', name: 'read_runtime_artifact', arguments: { artifact_id: archived.sourceArtifactId, source_scope: 'session', offset: 0, limit: 2000 } },
         { id: 'read-lines', name: 'read_runtime_artifact', arguments: { artifact_id: firstRead.sourceArtifactId, source_scope: 'session', start_line: 1, end_line: 3 } },

@@ -13,6 +13,11 @@ const SYSTEM_MANAGED_PROJECT_FILES = [
   '.capybara/harnesses/hook-authoring/hook-authoring.j2',
   '.capybara/harnesses/variable-authoring/manifest.json',
   '.capybara/harnesses/variable-authoring/variable-authoring.j2',
+  'tools/files/manifest.json',
+  'tools/files/runner.mjs',
+  'skills/project-files/SKILL.md',
+  'skills/project-files/references/safety.md',
+  'skills/project-files/scripts/inventory.mjs',
 ] as const
 const INITIAL_PROJECT_TEMPLATE_FILES = [
   'agent.md',

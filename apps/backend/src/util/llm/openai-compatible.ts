@@ -70,6 +70,9 @@ const SAFE_RESPONSE_HEADERS = new Set([
   'x-correlation-id',
   'x-envoy-upstream-service-time',
   'x-openai-request-id',
+  'x-ratelimit-reset',
+  'x-ratelimit-reset-requests',
+  'x-ratelimit-reset-tokens',
   'x-request-id',
   'x-response-time',
 ])
@@ -329,9 +332,65 @@ export function retryableLlmStatus(statusCode: number): boolean {
 }
 
 const INFINITE_RETRY_WALL_TIME_MS = 15 * 60_000
+/** A provider window can be several hours. Cap one sleep, then ask again. */
+export const QUOTA_RECOVERY_MAX_WAIT_MS = 6 * 60 * 60 * 1000
+/** Stop waiting only after this much scheduled quota delay, not after a few short retries. */
+export const QUOTA_RECOVERY_WALL_MS = 8 * 60 * 60 * 1000
+export const QUOTA_CONSERVATIVE_FIRST_WAIT_MS = 15 * 60 * 1000
+export const QUOTA_CONSERVATIVE_MAX_WAIT_MS = 60 * 60 * 1000
+const QUOTA_RETRY_FLOOR_MS = 1_000
+
+const RESET_HEADERS = ['x-ratelimit-reset-tokens', 'x-ratelimit-reset-requests', 'x-ratelimit-reset']
 
 function canRetry(failedAttempt: number, maxRetries: number): boolean {
   return maxRetries === -1 || failedAttempt <= maxRetries
+}
+
+export function providerQuotaSignal(statusCode: number | undefined, bodyText = ''): boolean {
+  if (statusCode === 429) return true
+  if (statusCode !== undefined && !retryableLlmStatus(statusCode)) return false
+  return /too many requests|rate limit|quota.{0,40}(?:exhaust|exceed|limit|window)|token window/i.test(bodyText)
+}
+
+function clampQuotaWait(delayMs: number): number {
+  if (!Number.isFinite(delayMs)) return QUOTA_CONSERVATIVE_FIRST_WAIT_MS
+  return Math.min(QUOTA_RECOVERY_MAX_WAIT_MS, Math.max(QUOTA_RETRY_FLOOR_MS, Math.round(delayMs)))
+}
+
+function delayUntil(targetMs: number, now: number): number | undefined {
+  if (!Number.isFinite(targetMs)) return undefined
+  return clampQuotaWait(targetMs - now)
+}
+
+function numericResetDelay(value: string, now: number): number | undefined {
+  const trimmed = value.trim()
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return undefined
+  const numeric = Number(trimmed)
+  if (!Number.isFinite(numeric) || numeric < 0) return undefined
+  if (numeric > 1e12) return delayUntil(numeric, now)
+  if (numeric > 1e9) return delayUntil(numeric * 1000, now)
+  return clampQuotaWait(numeric * 1000)
+}
+
+/** Prefer the provider's reset time. Otherwise wait long enough that a quota window is not polled. */
+export function quotaRecoveryDelayMs(input: { headers?: Record<string, string>; attempt: number; now?: number }): { delayMs: number; source: 'retry-after' | 'reset-header' | 'conservative' } {
+  const now = input.now ?? Date.now()
+  const headers = Object.fromEntries(Object.entries(input.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]))
+  const retryAfter = headers['retry-after']?.trim()
+  if (retryAfter) {
+    if (/^\d+(?:\.\d+)?$/.test(retryAfter)) return { delayMs: clampQuotaWait(Number(retryAfter) * 1000), source: 'retry-after' }
+    const parsed = Date.parse(retryAfter)
+    if (Number.isFinite(parsed)) return { delayMs: delayUntil(parsed, now) ?? QUOTA_RETRY_FLOOR_MS, source: 'retry-after' }
+  }
+  for (const name of RESET_HEADERS) {
+    const delayMs = headers[name] ? numericResetDelay(headers[name], now) : undefined
+    if (delayMs !== undefined) return { delayMs, source: 'reset-header' }
+  }
+  const exponent = Math.min(Math.max(input.attempt - 1, 0), 2)
+  return {
+    delayMs: Math.min(QUOTA_CONSERVATIVE_FIRST_WAIT_MS * 2 ** exponent, QUOTA_CONSERVATIVE_MAX_WAIT_MS),
+    source: 'conservative',
+  }
 }
 
 export function retryDelayMs(failedAttempt: number, randomValue = Math.random()): number {
@@ -365,8 +424,9 @@ async function waitForRetry(
   signal?: AbortSignal,
   onRetry?: LlmRetryHandler,
   statusCode?: number,
+  delayOverrideMs?: number,
 ): Promise<void> {
-  const delayMs = retryDelayMs(failedAttempt)
+  const delayMs = delayOverrideMs ?? retryDelayMs(failedAttempt)
   const notification = {
     attempt: failedAttempt + 1,
     maxAttempts: maxRetries === -1 ? -1 : maxRetries + 1,
@@ -393,8 +453,9 @@ async function postJsonWithRetry(
 ): Promise<RetriedHttpResult> {
   const serialized = serializeRequest(body, counts)
   const startedAt = Date.now()
+  const quotaWait = { attempts: 0, waitedMs: 0 }
   for (let attempt = 0; ; attempt += 1) {
-    if (maxRetries === -1 && Date.now() - startedAt >= INFINITE_RETRY_WALL_TIME_MS) throw new Error("LLM retry wall-clock budget exhausted")
+    if (maxRetries === -1 && Date.now() - startedAt - quotaWait.waitedMs >= INFINITE_RETRY_WALL_TIME_MS) throw new Error("LLM retry wall-clock budget exhausted")
     const attemptStartedAt = Date.now()
     const failedAttempt = attempt + 1
     signal?.throwIfAborted()
@@ -439,6 +500,9 @@ async function postJsonWithRetry(
     }
     const retryReason = semanticRetryReason
       ?? `HTTP ${result.statusCode}${result.statusMessage ? ` ${result.statusMessage}` : ''}`
+    if (!semanticRetryReason && await waitForProviderQuota(result, quotaWait, serialized, failedAttempt, maxRetries, startedAt, signal, onRetry, Date.now() - attemptStartedAt)) {
+      continue
+    }
     if (
       (!semanticRetryReason && !retryableLlmStatus(result.statusCode))
       || !canRetry(failedAttempt, maxRetries)
@@ -455,6 +519,37 @@ async function postJsonWithRetry(
       semanticRetryReason ? undefined : result.statusCode,
     )
   }
+}
+
+async function waitForProviderQuota(
+  result: HttpResult,
+  quotaWait: { attempts: number; waitedMs: number },
+  request: SerializedRequest,
+  failedAttempt: number,
+  maxRetries: number,
+  startedAt: number,
+  signal: AbortSignal | undefined,
+  onRetry: LlmRetryHandler | undefined,
+  failedRequestMs: number,
+): Promise<boolean> {
+  if (!providerQuotaSignal(result.statusCode, result.text)) return false
+  const plan = quotaRecoveryDelayMs({ headers: result.responseHeaders, attempt: quotaWait.attempts + 1 })
+  if (quotaWait.waitedMs + plan.delayMs > QUOTA_RECOVERY_WALL_MS) {
+    throw httpResultError(result, request, failedAttempt, maxRetries, startedAt, `provider quota window did not recover within ${QUOTA_RECOVERY_WALL_MS}ms: ${result.text}`)
+  }
+  quotaWait.attempts += 1
+  quotaWait.waitedMs += plan.delayMs
+  await waitForRetry(
+    failedAttempt,
+    maxRetries,
+    `provider quota window; waiting ${plan.delayMs}ms (${plan.source}) before resuming the same request`,
+    failedRequestMs,
+    signal,
+    onRetry,
+    result.statusCode,
+    plan.delayMs,
+  )
+  return true
 }
 
 class SseDecoder {
@@ -596,8 +691,9 @@ async function postSseWithRetry(
 ): Promise<RetriedHttpResult> {
   const serialized = serializeRequest(body, counts)
   const startedAt = Date.now()
+  const quotaWait = { attempts: 0, waitedMs: 0 }
   for (let attempt = 0; ; attempt += 1) {
-    if (maxRetries === -1 && Date.now() - startedAt >= INFINITE_RETRY_WALL_TIME_MS) throw new Error("LLM retry wall-clock budget exhausted")
+    if (maxRetries === -1 && Date.now() - startedAt - quotaWait.waitedMs >= INFINITE_RETRY_WALL_TIME_MS) throw new Error("LLM retry wall-clock budget exhausted")
     const attemptStartedAt = Date.now()
     const failedAttempt = attempt + 1
     controller.onAttemptStart()
@@ -661,6 +757,9 @@ async function postSseWithRetry(
           result.responseHeaders,
         ),
       }
+    }
+    if (!controller.hasExposedOutput() && await waitForProviderQuota(result, quotaWait, serialized, failedAttempt, maxRetries, startedAt, signal, onRetry, Date.now() - attemptStartedAt)) {
+      continue
     }
     if (!retryableLlmStatus(result.statusCode) || !canRetry(failedAttempt, maxRetries)) {
       throw httpResultError(result, serialized, failedAttempt, maxRetries, startedAt)
