@@ -11,7 +11,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding } from '#p
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 const hint = /search only the user's own playlists/
-const quantityHint = /answer argument to complete_task must be only the bare scalar/
+const quantityHint = /submit only the value the instruction asks for/
 
 const runtimeData = {
   request_binding: {},
