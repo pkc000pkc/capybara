@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { workbenchMenus, type WorkbenchApplication, type WorkbenchApplicationBlock, type WorkbenchProject, type WorkbenchThreadEntry } from "@/app/workbench-data";
-import type { ApplicationInstanceView, ApplicationReceiptView, ApplicationRuntimeStatus, BrowserSessionEvent, BrowserSessionState, MarketResearchHostResult, ProductCapabilityStatus, RegisteredProject, SessionDirectorySnapshot } from "@/app/workbench-bridge";
+import type { ApplicationInstanceView, ApplicationReceiptView, ApplicationRuntimeStatus, BrowserSessionEvent, BrowserSessionState, MarketResearchHostResult, ProductCapabilityStatus, RegisteredProject, ResearchApplicationView, SessionDirectorySnapshot } from "@/app/workbench-bridge";
 import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
 
 import { activityRows, activityStatus, activityTime, type ActivityRow } from "./runtime-activity";
@@ -205,7 +205,7 @@ function persistedSessions(items: PersistedSessionView[]): WorkbenchProject["ses
 }
 
 
-function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, research?: MarketResearchHostResult | null, runtime?: ApplicationRuntimeStatus | null, projectArtifacts: ProjectArtifactView[] = []): WorkbenchApplication {
+function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, research?: MarketResearchHostResult | null, runtime?: ApplicationRuntimeStatus | null, projectArtifacts: ProjectArtifactView[] = [], researchLoop?: ResearchApplicationView | null): WorkbenchApplication {
   const runtimeInstance = runtime?.instances.find((item) => ["running", "health_checking", "starting", "degraded"].includes(item.status)) ?? runtime?.instances.at(-1);
   const runtimeRunning = runtimeInstance?.status === "running";
   // A published artifact can remain readable after its hosted instance stops.
@@ -271,7 +271,7 @@ function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, resear
     status: appStatus,
     address: research?.application?.address ?? runtimeAddress,
     blocks: [
-      { id: `${project.id}:summary`, kind: "summary", label: "项目状态", value: research ? `000682 · ${research.status === "succeeded" ? "研究已完成" : "研究未完成"}` : isEmpty ? "空目录 · 等待第一条指示" : "项目已登记 · 等待第一轮工作", tone: "accent" },
+      { id: `${project.id}:summary`, kind: "summary", label: "项目状态", value: researchLoop?.goal ? `${researchLoop.goal.ticker ?? "未指定标的"} · 目标修订 ${researchLoop.goal.revision}` : research ? `${research.ticker} · ${research.status === "succeeded" ? "研究已完成" : "研究未完成"}` : isEmpty ? "空目录 · 等待第一条指示" : "项目已登记 · 等待第一轮工作", tone: "accent" },
       ...(hasResearch ? [
         { id: `${project.id}:steps`, kind: "list" as const, title: "研究步骤", items: researchSteps.length ? researchSteps : ["暂无步骤记录"] },
         ...(recommendationItems.length ? [{ id: `${project.id}:recommendation`, kind: "list" as const, title: "分析结论（待人工审查）", items: recommendationItems }] : []),
@@ -368,6 +368,8 @@ export default function WorkbenchPage() {
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [capabilityStatus, setCapabilityStatus] = useState<ProductCapabilityStatus | null>(null);
   const [marketResearch, setMarketResearch] = useState<MarketResearchHostResult | null>(null);
+  const [researchGoalText, setResearchGoalText] = useState("");
+  const [researchApplication, setResearchApplication] = useState<ResearchApplicationView | null>(null);
   const [projectArtifacts, setProjectArtifacts] = useState<ProjectArtifactView[]>([]);
   const [artifactReviewBusyId, setArtifactReviewBusyId] = useState<string | null>(null);
   const [applicationRuntime, setApplicationRuntime] = useState<ApplicationRuntimeStatus | null>(null);
@@ -538,7 +540,7 @@ export default function WorkbenchPage() {
   useEffect(() => {
     if (followOutput.current && threadElement.current) threadElement.current.scrollTop = threadElement.current.scrollHeight;
   }, [extraMessages, activity.trace.length]);
-  const application = localProject?.id === project.id ? localApplicationFor(project, localProjectIsEmpty, marketResearch, applicationRuntime, projectArtifacts) : undefined;
+  const application = localProject?.id === project.id ? localApplicationFor(project, localProjectIsEmpty, marketResearch, applicationRuntime, projectArtifacts, researchApplication) : undefined;
   const applicationInstance = applicationRuntime?.instances.find((item) => ["running", "health_checking", "starting", "degraded"].includes(item.status)) ?? applicationRuntime?.instances.at(-1);
   const applicationInstanceLive = Boolean(applicationInstance && ["running", "health_checking", "starting", "degraded"].includes(applicationInstance.status));
   const applicationPublished = Boolean(marketResearch?.application?.address || applicationRuntime?.manifest);
@@ -818,6 +820,8 @@ export default function WorkbenchPage() {
     // Clearing it on project switch prevents a previous project's result from
     // appearing while the new session is still hydrating.
     setMarketResearch(null);
+    setResearchApplication(null);
+    setResearchGoalText("");
     setProjectArtifacts([]);
   }, [localProject?.id]);
 
@@ -829,6 +833,13 @@ export default function WorkbenchPage() {
       if (!disposed && result) rememberMarketResearch(result);
     }).catch(() => {
       // A missing result is a normal state for projects that have not run research.
+    });
+    void bridge.loadResearchApplication({ opaqueDirectoryRef }).then((result) => {
+      if (disposed || !result) return;
+      setResearchApplication(result);
+      if (result.goal?.statement) setResearchGoalText((current) => current.trim() ? current : result.goal?.statement ?? "");
+    }).catch(() => {
+      // The application page is absent until the agent shapes it.
     });
     return () => { disposed = true; };
   }, [opaqueDirectoryRef]);
@@ -923,8 +934,15 @@ export default function WorkbenchPage() {
           const state = event.payload as RuntimeMcpState;
           setActivity(current => ({ ...current, mcpInputs: state.inputRequests }));
         }
-        if (event.type === "run.state.changed" && ["cancelled", "completed", "failed"].includes((event.payload as { status: string }).status)) {
+        if (event.type === "run.state.changed" && ["cancelled", "completed", "failed", "paused"].includes((event.payload as { status: string }).status)) {
           setActivity(current => ({ ...current, branchQuestions: [] }));
+          const activeDirectoryRef = currentOpaqueDirectoryRef.current;
+          if (activeDirectoryRef) {
+            void bridge.loadResearchApplication({ opaqueDirectoryRef: activeDirectoryRef }).then((result) => {
+              if (!result || currentOpaqueDirectoryRef.current !== activeDirectoryRef) return;
+              setResearchApplication(result);
+            }).catch(() => undefined);
+          }
         }
         if (event.type === "tool.call.completed") {
           const result = marketResearchFromTraceEvent(event as RuntimeTraceEvent);
@@ -1364,10 +1382,11 @@ export default function WorkbenchPage() {
     }
     try {
       if (browserSessionId) await closeInteractiveBrowser();
-      const dashboardAddress = marketResearch?.application?.persistentAddress || marketResearch?.application?.address;
+      const dashboardAddress = researchApplication?.pageUrl || researchApplication?.pageFileUrl || marketResearch?.application?.persistentAddress || marketResearch?.application?.address;
       if (dashboardAddress) {
-        await bridge.openApplication({ opaqueDirectoryRef, url: dashboardAddress, title: "000682 行情看板" });
-        setRuntimeError("已在 Capybara 内嵌浏览器中打开 000682 行情看板");
+        const title = researchApplication?.application?.name || (marketResearch?.ticker ? `${marketResearch.ticker} 行情看板` : "行情研究");
+        await bridge.openApplication({ opaqueDirectoryRef, url: dashboardAddress, title });
+        setRuntimeError(`已在 Capybara 内嵌浏览器中打开${title}。请在应用页面查看结果。`);
         return;
       }
       let instance: ApplicationInstanceView | undefined = applicationInstance;
@@ -1566,46 +1585,43 @@ export default function WorkbenchPage() {
     }
   }
 
-  async function requestMarketResearch() {
+  async function submitResearchGoal() {
     const bridge = window.capybaraDesktop;
+    const statement = researchGoalText.trim();
     if (!bridge || !opaqueDirectoryRef) {
-      setRuntimeError("请先打开本地项目后运行市场研究");
+      setRuntimeError("请先打开本地项目后再写下研究目标");
+      return;
+    }
+    if (!statement) {
+      setRuntimeError("请用自然语言写下研究目标");
       return;
     }
     setMarketResearchBusy(true);
     setRuntimeError(null);
     try {
-      const researchRequest = {
-        opaqueDirectoryRef,
-        ticker: "000682",
-        today: new Date().toISOString().slice(0, 10),
-        reportUrls: [
-          "https://static.cninfo.com.cn/finalpage/2026-04-24/1225161855.PDF",
-          "https://static.cninfo.com.cn/finalpage/2025-04-23/1223215550.PDF",
-          "https://static.cninfo.com.cn/finalpage/2024-04-19/1219670688.PDF",
-        ],
-      };
-      let result = await bridge.runMarketResearch(researchRequest);
-      const marketDataUnknown = result.status === "unknown" && result.steps.some((step) => step.step === "market_data" && step.status === "unknown");
-      if (marketDataUnknown) {
-        const fallbackToday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-        result = await bridge.runMarketResearch({ ...researchRequest, today: fallbackToday });
+      const goal = await bridge.setResearchGoal({ opaqueDirectoryRef, statement });
+      setResearchGoalText(goal.statement);
+      let activeRuntimeId = runtimeId;
+      let activeRuntimeSessionId = knownSessionId(localProject?.sessions ?? [], runtimeSessionId ?? activeSessionIdStateForProject(localProject?.id ?? project.id, activeSessionId));
+      if (!activeRuntimeId) {
+        const connection = await bridge.connectRuntime({ opaqueDirectoryRef, ...(activeRuntimeSessionId ? { sessionId: activeRuntimeSessionId } : {}) });
+        activeRuntimeId = connection.runtimeId;
+        activeRuntimeSessionId = connection.sessionId;
+        setRuntimeId(activeRuntimeId);
+        setRuntimeSessionId(activeRuntimeSessionId);
+        setActiveSessionId(activeRuntimeSessionId);
+        if (localProject) rememberRuntimeSessionId(localProject.id, activeRuntimeSessionId);
       }
-      rememberMarketResearch(result);
-      const states = result.steps.map((step) => `${step.step}:${step.status}`).join(" · ");
-      const summaryText = `000682 市场研究已完成：${states}${result.application?.address ? `。看板：${result.application.address}` : ""}`;
-      const messageId = `market-research:${crypto.randomUUID()}`;
-      const sessionId = runtimeSessionId ?? activeSessionIdStateForProject(localProject?.id ?? project.id, activeSessionId);
-      if (sessionId) {
-        try {
-          await bridge.appendRuntimeMessage({ opaqueDirectoryRef, sessionId, role: "assistant", text: summaryText, id: messageId, requestId: messageId });
-        } catch (error) {
-          setRuntimeError(`研究已完成，但会话记录保存失败：${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      setExtraMessages((current) => mergeTranscriptMessage(current, { id: messageId, role: "agent", body: summaryText, time: "刚刚", status: "completed" }));
+      if (!activeRuntimeSessionId) throw new Error("本地会话仍在连接，暂时不能把目标交给 Agent");
+      const instruction = `研究目标已写入项目（修订 ${goal.revision}）：${goal.statement}\n请调用 update_research_application，根据这个目标创建或更新行情应用：调整页面和规则，让应用自己拉数、分析并写出可读页面。不要只重复运行固定模板。约定要写入项目上下文。我从应用页面看结果。`;
+      const id = crypto.randomUUID();
+      await bridge.sendRuntimeFrame({ runtimeId: activeRuntimeId, frame: createChatFrame(activeRuntimeSessionId, instruction, { commandId: id, clientMessageId: `message:${id}` }) });
+      setExtraMessages((current) => mergeTranscriptMessage(current, { id: `message:${id}`, role: "user", body: instruction, time: "刚刚", status: "queued" }));
+      setAppOpen(true);
+      setActivityOpen(false);
+      setRuntimeError("研究目标已保存，并已交给 Agent。结果会出现在应用页面，而不是只留在这段聊天里。");
     } catch (error) {
-      setRuntimeError(error instanceof Error ? error.message : "市场研究失败");
+      setRuntimeError(error instanceof Error ? error.message : "研究目标没有交给 Agent");
     } finally {
       setMarketResearchBusy(false);
     }
@@ -1671,8 +1687,8 @@ export default function WorkbenchPage() {
       {appOpen && application && <aside className="wb-app-panel" data-open="true" aria-label="项目应用">
         <header className="wb-panel-header"><div><span className="wb-eyebrow">项目应用</span><h2>{applicationRestoringForProject ? "正在恢复项目应用" : application.name}</h2></div><span className="wb-panel-count">{applicationRestoringForProject ? "恢复中" : application.version}</span><button className="wb-icon-button" onClick={() => setAppOpen(false)} aria-label="关闭项目应用">×</button></header>
         <nav className="wb-page-tabs" aria-label="应用页面">{[["overview", "总览"], ["plan", "内容与数据"], ["references", "资料来源"]].map(([id, label]) => <button className="wb-page-tab" data-active={appTab === id} key={id} onClick={() => setAppTab(id)}>{label}</button>)}</nav>
-        <div className="wb-app-toolbar"><div className="wb-app-identity"><span className="wb-app-state">运行实例：{applicationRestoringForProject ? "恢复中" : applicationStatusLabel}</span><code className="wb-app-address">{applicationRestoringForProject ? "正在读取项目应用状态" : applicationInstanceLive ? applicationInstance?.browserUrl ?? "本地地址待分配" : (marketResearch?.application?.address ?? "本地地址待分配")}</code>{applicationInstanceLive && applicationInstance && !applicationRestoringForProject && <small className="wb-app-note">PID {applicationInstance.pid ?? "—"} · 端口 {applicationInstance.port} · {applicationInstance.health.status}</small>}<small className="wb-app-note">发布内容：{applicationRestoringForProject ? "恢复中" : applicationPublishLabel} · 嵌入视图：{applicationViewLabel}</small></div><div className="wb-app-controls"><span className="wb-app-layout-status" data-layout={applicationLayout}>布局：{applicationLayout === "full" ? "展开" : "侧栏"}</span><button onClick={() => void requestMarketResearch()} disabled={marketResearchBusy || applicationRestoringForProject || !opaqueDirectoryRef}>{marketResearchBusy ? "研究中…" : marketResearch ? "重新运行 000682 研究" : "运行 000682 市场研究"}</button><button onClick={requestApplicationControl} disabled={applicationRestoringForProject}>{applicationRestoringForProject ? "恢复中…" : marketResearch?.application?.address || applicationInstance?.status === "running" ? "打开应用" : "启动应用"}</button>{!applicationRestoringForProject && applicationInstance?.status === "running" && <button onClick={() => void stopProjectApplication()}>停止</button>}{!applicationRestoringForProject && applicationInstance && <button onClick={() => void restartProjectApplication()}>重启</button>}{!applicationRestoringForProject && applicationInstance?.status === "running" && <button onClick={() => void updateProjectApplication()}>更新</button>}{!applicationRestoringForProject && applicationRuntime?.versions && applicationRuntime.versions.length > 1 && <button onClick={() => void rollbackProjectApplication()}>回滚</button>}{!applicationRestoringForProject && applicationLayoutAvailable && <button aria-pressed={applicationLayout === "full"} onClick={() => void changeApplicationLayout("full")}>展开</button>}{!applicationRestoringForProject && applicationLayoutAvailable && <button aria-pressed={applicationLayout === "side"} onClick={() => void changeApplicationLayout("side")}>收起</button>}</div></div>
-        <div className="wb-app-scroll"><section className="wb-app-card wb-session-communication-card"><div className="wb-app-card-header"><h3>会话通信</h3><p>应用和会话通过统一消息协议通信，消息会保存到当前项目。</p></div><div className="wb-session-communication-body"><div className="wb-session-directory-list">{(sessionDirectory?.items ?? []).map((item) => <div className="wb-session-directory-item" key={item.id}><div><strong>{item.name}</strong><small>{item.id.slice(-8)} · {item.status}</small></div><p>{item.role}：{item.description}</p></div>)}</div><label>目标会话<select value={sessionMessageTarget} onChange={(event) => setSessionMessageTarget(event.target.value)}><option value="">请选择会话</option>{(sessionDirectory?.items ?? []).filter((item) => item.id !== (runtimeSessionId ?? activeSessionId)).map((item) => <option value={item.id} key={item.id}>{item.name} · {item.role} · {item.id.slice(-8)}</option>)}</select></label><label>发送内容<input value={sessionMessageText} onChange={(event) => setSessionMessageText(event.target.value)} /></label><div className="wb-settings-actions"><button type="button" onClick={() => void sendSessionMessage(sessionMessageTarget, sessionMessageText)} disabled={sessionMessageBusy || !sessionMessageTarget}>{sessionMessageBusy ? "发送中…" : "发送到会话"}</button><button type="button" onClick={() => void sendSessionMessage(runtimeSessionId ?? activeSessionId, "hello", "application:" + project.id, true)} disabled={sessionMessageBusy || !(runtimeSessionId ?? activeSessionId)}>应用发送 hello</button></div>{sessionMessageResult && <p className="wb-settings-status" role="status">{sessionMessageResult}</p>}<p className="wb-app-note">当前目录：{sessionDirectory?.items.length ?? 0} 个会话 · 当前会话 {runtimeSessionId ?? activeSessionId}</p></div></section><p className="wb-app-note">应用内容由当前会话持续维护，所有资料都保留来源和版本。</p>{resourceStatus && <p className="wb-settings-status wb-app-feedback" role="status" aria-live="polite">{resourceStatus}</p>}{marketResearch && <section className="wb-research-card"><div className="wb-app-section-title"><span>{marketResearch.ticker} 研究闭环</span><strong>{marketResearch.status === "succeeded" ? "已完成" : marketResearch.status}</strong></div><p>{marketResearch.recommendation ? `建议立场：${marketResearch.recommendation.stance}（待人工审查）` : "尚未形成建议"}</p><p className="wb-app-note">{marketResearch.steps.map((step) => `${step.step}:${step.status}`).join(" · ")}</p>{marketResearch.recommendation?.rationale.map((item) => <p className="wb-app-note" key={item}>· {item}</p>)}</section>}{marketResearch?.application?.address && <p className="wb-app-note"><button className="wb-object-link" onClick={() => void openDashboard()}>打开 {marketResearch.ticker} 行情看板窗口</button></p>}<div className="wb-app-card"><div className="wb-app-card-header"><h3>{project.name}</h3><p>{project.description}</p></div><div className="wb-app-card-body">{applicationRestoringForProject ? <p className="wb-app-note">正在恢复项目应用状态，发布内容和研究结果将在读取完成后显示。</p> : application.blocks.filter((block) => appTab === "overview" || (appTab === "plan" ? block.kind === "list" : block.kind === "references")).map((block) => renderApplicationBlock(block, reviewProjectArtifact, verifyProjectArtifact, artifactReviewBusyId))}</div></div></div><footer className="wb-app-footer">{applicationRestoringForProject ? "恢复中" : application.version}<span> · </span><button className="wb-object-link" onClick={() => { setAppOpen(false); setActivityOpen(true); }}>查看运行差异</button></footer>
+        <div className="wb-app-toolbar"><div className="wb-app-identity"><span className="wb-app-state">运行实例：{applicationRestoringForProject ? "恢复中" : applicationStatusLabel}</span><code className="wb-app-address">{applicationRestoringForProject ? "正在读取项目应用状态" : applicationInstanceLive ? applicationInstance?.browserUrl ?? "本地地址待分配" : (researchApplication?.pageUrl ?? researchApplication?.pageFileUrl ?? marketResearch?.application?.address ?? "本地地址待分配")}</code>{applicationInstanceLive && applicationInstance && !applicationRestoringForProject && <small className="wb-app-note">PID {applicationInstance.pid ?? "—"} · 端口 {applicationInstance.port} · {applicationInstance.health.status}</small>}<small className="wb-app-note">发布内容：{applicationRestoringForProject ? "恢复中" : applicationPublishLabel} · 嵌入视图：{applicationViewLabel}</small></div><div className="wb-app-controls"><span className="wb-app-layout-status" data-layout={applicationLayout}>布局：{applicationLayout === "full" ? "展开" : "侧栏"}</span><button onClick={() => void submitResearchGoal()} disabled={marketResearchBusy || applicationRestoringForProject || !opaqueDirectoryRef}>{marketResearchBusy ? "交给 Agent…" : "把研究目标交给 Agent"}</button><button onClick={requestApplicationControl} disabled={applicationRestoringForProject}>{applicationRestoringForProject ? "恢复中…" : marketResearch?.application?.address || applicationInstance?.status === "running" ? "打开应用" : "启动应用"}</button>{!applicationRestoringForProject && applicationInstance?.status === "running" && <button onClick={() => void stopProjectApplication()}>停止</button>}{!applicationRestoringForProject && applicationInstance && <button onClick={() => void restartProjectApplication()}>重启</button>}{!applicationRestoringForProject && applicationInstance?.status === "running" && <button onClick={() => void updateProjectApplication()}>更新</button>}{!applicationRestoringForProject && applicationRuntime?.versions && applicationRuntime.versions.length > 1 && <button onClick={() => void rollbackProjectApplication()}>回滚</button>}{!applicationRestoringForProject && applicationLayoutAvailable && <button aria-pressed={applicationLayout === "full"} onClick={() => void changeApplicationLayout("full")}>展开</button>}{!applicationRestoringForProject && applicationLayoutAvailable && <button aria-pressed={applicationLayout === "side"} onClick={() => void changeApplicationLayout("side")}>收起</button>}</div></div>
+        <div className="wb-app-scroll"><section className="wb-app-card wb-research-goal"><div className="wb-app-card-header"><h3>研究目标</h3><p>用自然语言写下或调整目标。目标会留下来，Agent 再据此创建或更新应用。</p></div><label className="wb-research-goal-field">目标<textarea value={researchGoalText} onChange={(event) => setResearchGoalText(event.target.value)} rows={3} placeholder="例如：研究 000682 近一个月量价，下跌时在页面标注" /></label>{researchApplication?.goal && <p className="wb-app-note">已保存修订 {researchApplication.goal.revision}{researchApplication.goal.ticker ? ` · ${researchApplication.goal.ticker}` : ""}{researchApplication.application ? ` · 应用 ${researchApplication.application.versionId}` : ""}</p>}{researchApplication?.latest?.summary && <p className="wb-app-note">最近一轮写在页面上：{researchApplication.latest.summary}</p>}<div className="wb-settings-actions"><button type="button" onClick={() => void openDashboard()} disabled={!researchApplication?.pageUrl && !researchApplication?.pageFileUrl && !marketResearch?.application?.address}>打开应用页面</button></div><p className="wb-app-note">人主要从应用页面看结果。页面上的「呼叫 Agent」会启动一次真实的 Agent 运行。</p></section><section className="wb-app-card wb-session-communication-card"><div className="wb-app-card-header"><h3>会话通信</h3><p>应用和会话通过统一消息协议通信，消息会保存到当前项目。</p></div><div className="wb-session-communication-body"><div className="wb-session-directory-list">{(sessionDirectory?.items ?? []).map((item) => <div className="wb-session-directory-item" key={item.id}><div><strong>{item.name}</strong><small>{item.id.slice(-8)} · {item.status}</small></div><p>{item.role}：{item.description}</p></div>)}</div><label>目标会话<select value={sessionMessageTarget} onChange={(event) => setSessionMessageTarget(event.target.value)}><option value="">请选择会话</option>{(sessionDirectory?.items ?? []).filter((item) => item.id !== (runtimeSessionId ?? activeSessionId)).map((item) => <option value={item.id} key={item.id}>{item.name} · {item.role} · {item.id.slice(-8)}</option>)}</select></label><label>发送内容<input value={sessionMessageText} onChange={(event) => setSessionMessageText(event.target.value)} /></label><div className="wb-settings-actions"><button type="button" onClick={() => void sendSessionMessage(sessionMessageTarget, sessionMessageText)} disabled={sessionMessageBusy || !sessionMessageTarget}>{sessionMessageBusy ? "发送中…" : "发送到会话"}</button><button type="button" onClick={() => void sendSessionMessage(runtimeSessionId ?? activeSessionId, "缺少完成研究页面所需的数据，请按当前约定再分析并更新应用。", "application:" + project.id, true)} disabled={sessionMessageBusy || !(runtimeSessionId ?? activeSessionId)}>应用呼叫 Agent</button></div>{sessionMessageResult && <p className="wb-settings-status" role="status">{sessionMessageResult}</p>}<p className="wb-app-note">当前目录：{sessionDirectory?.items.length ?? 0} 个会话 · 当前会话 {runtimeSessionId ?? activeSessionId}</p></div></section><p className="wb-app-note">应用内容由当前会话持续维护，所有资料都保留来源和版本。</p>{resourceStatus && <p className="wb-settings-status wb-app-feedback" role="status" aria-live="polite">{resourceStatus}</p>}{marketResearch && <section className="wb-research-card"><div className="wb-app-section-title"><span>{marketResearch.ticker} 研究闭环</span><strong>{marketResearch.status === "succeeded" ? "已完成" : marketResearch.status}</strong></div><p>{marketResearch.recommendation ? `建议立场：${marketResearch.recommendation.stance}（待人工审查）` : "尚未形成建议"}</p><p className="wb-app-note">{marketResearch.steps.map((step) => `${step.step}:${step.status}`).join(" · ")}</p>{marketResearch.recommendation?.rationale.map((item) => <p className="wb-app-note" key={item}>· {item}</p>)}</section>}{marketResearch?.application?.address && <p className="wb-app-note"><button className="wb-object-link" onClick={() => void openDashboard()}>打开 {marketResearch.ticker} 行情看板窗口</button></p>}<div className="wb-app-card"><div className="wb-app-card-header"><h3>{project.name}</h3><p>{project.description}</p></div><div className="wb-app-card-body">{applicationRestoringForProject ? <p className="wb-app-note">正在恢复项目应用状态，发布内容和研究结果将在读取完成后显示。</p> : application.blocks.filter((block) => appTab === "overview" || (appTab === "plan" ? block.kind === "list" : block.kind === "references")).map((block) => renderApplicationBlock(block, reviewProjectArtifact, verifyProjectArtifact, artifactReviewBusyId))}</div></div></div><footer className="wb-app-footer">{applicationRestoringForProject ? "恢复中" : application.version}<span> · </span><button className="wb-object-link" onClick={() => { setAppOpen(false); setActivityOpen(true); }}>查看运行差异</button></footer>
       </aside>}
                   {activityOpen && <aside className="wb-utility-panel" aria-label="当前渲染上下文">
         <header className="wb-panel-header"><div><span className="wb-eyebrow">上下文</span><h2>上下文文档</h2></div><button className="wb-icon-button" onClick={() => setActivityOpen(false)} aria-label="关闭渲染上下文">×</button></header>

@@ -381,7 +381,8 @@ summary:focus-visible,
 .wb-settings-section { border-top: 1px solid var(--wb-line); padding-top: 14px; }
 .wb-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .wb-settings-grid label, .wb-variable-row { display: grid; gap: 5px; color: var(--wb-muted); font-size: 12px; }
-.wb-settings-grid input, .wb-settings-grid select, .wb-variable-row textarea { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid var(--wb-line); border-radius: 7px; background: #f8fbfb; color: var(--wb-ink); font: inherit; }
+.wb-settings-grid input, .wb-settings-grid select, .wb-variable-row textarea, .wb-research-goal-field textarea { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid var(--wb-line); border-radius: 7px; background: #f8fbfb; color: var(--wb-ink); font: inherit; }
+.wb-research-goal-field { display: grid; gap: 6px; font-size: 12px; }
 .wb-settings-wide { grid-column: 1 / -1; }
 .wb-settings-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
 .wb-settings-actions input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--wb-line); border-radius: 7px; background: #f8fbfb; color: var(--wb-ink); font: inherit; }

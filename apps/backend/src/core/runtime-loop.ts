@@ -89,6 +89,24 @@ import { assertRuntimeCapabilityCall, assertRuntimeDecision, capabilityAccessDen
 import type { RuntimeCapabilityAuthorization, RuntimeCapabilityBinding, RuntimeCapabilityProjection, RuntimeChildAssignment, RuntimeExecutionState, RuntimePlanTask, RuntimeTaskControl } from '#protocol/runtime-protocol'
 import { createHttpBrowserExecutor } from '#core/http-browser-executor'
 import { createDefaultMarketResearchService } from '#core/stock-market-research-factory'
+import { createEastmoneyMarketDataProvider } from '#core/market-data-eastmoney-provider'
+import {
+  addResearchAgreement,
+  loadResearchGoal,
+  marketResearchApplicationFor,
+  rememberResearchContextEntry,
+  researchAgentInstruction,
+  researchContextBody,
+  researchContextEntryId,
+  setResearchGoal,
+  shapeResearchApplication,
+  type ResearchAgentRequest,
+  type ResearchAgentResponse,
+  type ResearchPageSpec,
+} from '#core/market-research-loop'
+import { writeResearchContextNote } from '#core/market-research-context'
+import type { MarketResearchProviders } from '#core/market-research-service'
+import { createHttpReportProvider } from '#core/report-http-provider'
 import { ProjectArtifactIndex } from '#core/project-artifact-index'
 import {
   discardOrphanToolMessages,
@@ -356,6 +374,8 @@ export interface RuntimeLoopOptions {
   initialVariableOverrides?: Record<string, string>
   skillMarketplace?: RuntimeSkillMarketplace
   applicationHost?: (input: RuntimeApplicationHostRequest) => Promise<RuntimeApplicationHostResult>
+  /** Fixture providers for the market-research application loop. Production uses the live quote and report providers. */
+  marketResearchProviders?: MarketResearchProviders
   browserHost?: (input: RuntimeBrowserHostRequest) => Promise<RuntimeBrowserHostResult>
   openExternalMcpUrl?: (url: string) => Promise<void>
   childAgentHost?: (input: {
@@ -586,6 +606,7 @@ export class RuntimeLoop extends Loop {
   private readonly skillRegistry: SkillRegistry
   private readonly skillMarketplace: RuntimeSkillMarketplace
   private readonly applicationHost?: RuntimeLoopOptions['applicationHost']
+  private readonly marketResearchProviders?: MarketResearchProviders
   private readonly browserHost?: RuntimeLoopOptions['browserHost']
   private readonly openExternalMcpUrl?: RuntimeLoopOptions['openExternalMcpUrl']
   private readonly openingMcpUrls = new Set<string>()
@@ -832,6 +853,7 @@ export class RuntimeLoop extends Loop {
     this.skillRegistry.load(config.skills)
     this.skillMarketplace = options.skillMarketplace ?? new SkillMarketplaceService(this.projectDir)
     this.applicationHost = options.applicationHost
+    this.marketResearchProviders = options.marketResearchProviders
     this.browserHost = options.browserHost
     this.openExternalMcpUrl = options.openExternalMcpUrl
     if (this.browserHost) {
@@ -12351,6 +12373,8 @@ export class RuntimeLoop extends Loop {
           ? await this.browserActionTool(request.arguments, request)
         : request.name === 'market_research'
           ? await this.marketResearchTool(request.arguments)
+          : request.name === 'update_research_application'
+            ? await this.updateResearchApplicationTool(request.arguments)
           : request.name === 'read_runtime_artifact'
         ? this.readRuntimeArtifactTool(request.arguments, request.authorization)
         : request.name === 'recall_context'
@@ -13486,6 +13510,160 @@ export class RuntimeLoop extends Loop {
     }) as JsonObject
     this.browserReadHistory.set(normalizedUrl, { status: 'succeeded', output })
     return output
+  }
+
+  private researchProviders(): MarketResearchProviders {
+    if (this.marketResearchProviders) return this.marketResearchProviders
+    return {
+      marketData: createEastmoneyMarketDataProvider(),
+      reports: createHttpReportProvider({
+        projectRoot: this.projectDir,
+        quarantineRoot: path.join(this.projectDir, '.capybara', 'runtime', 'research', 'market-research-application'),
+      }),
+    }
+  }
+
+  private commitResearchContext(body: string, sourceId: string): { entryId: string; revision: number } {
+    if (this.childAgentMode || this.projectContextReadOnly) throw new Error('project context is read only')
+    const previousRevision = this.projectContextDocumentEngine.snapshot().revision
+    const result = writeResearchContextNote(this.projectContextDocumentEngine, {
+      body,
+      sourceId,
+      previousEntryId: researchContextEntryId(this.projectDir),
+    })
+    this.persistProjectContext(previousRevision)
+    rememberResearchContextEntry(this.projectDir, result.entryId, sourceId)
+    this.snapshotRevision += 1
+    return result
+  }
+
+  private enqueueResearchAgentRun(request: ResearchAgentRequest): ResearchAgentResponse {
+    if (!this.sessionId) return { started: false, queued: false, detail: '应用回叫时没有会话，Agent 运行没有启动' }
+    const text = researchAgentInstruction(request)
+    const commandId = `research-agent-${randomUUID()}`
+    const clientMessageId = `research-agent-message-${randomUUID()}`
+    let autoStart = !['running', 'waiting', 'pause_requested', 'interrupting'].includes(this.run.status)
+    const commandFor = (): ClientCommand => ({
+      version: 1,
+      kind: 'command',
+      id: commandId,
+      type: 'chat.message.send',
+      sessionId: this.sessionId as string,
+      timestamp: now(),
+      payload: { clientMessageId, content: [{ type: 'text', text }], autoStart },
+    })
+    let command = commandFor()
+    try {
+      this.validate(command)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!autoStart || !/busy/iu.test(message)) return { started: false, queued: false, detail: message }
+      autoStart = false
+      command = commandFor()
+      try {
+        this.validate(command)
+      } catch (retryError) {
+        return { started: false, queued: false, detail: retryError instanceof Error ? retryError.message : String(retryError) }
+      }
+    }
+    this.execute(command, this.snapshotRevision + 1)
+    return {
+      started: autoStart,
+      queued: !autoStart,
+      commandId,
+      detail: autoStart ? `已启动 Agent 运行：${request.text}` : `已写入当前 Agent 运行：${request.text}`,
+    }
+  }
+
+  private async updateResearchApplicationTool(args: unknown): Promise<JsonObject> {
+    if (!isObject(args)) throw new Error('update_research_application requires an object')
+    const allowed = new Set(['goal', 'ticker', 'report_urls', 'agreements', 'rules', 'pages', 'name', 'interval_ms'])
+    for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error(`update_research_application does not accept ${key}`)
+    const goalText = typeof args.goal === 'string' ? args.goal.trim() : undefined
+    if (args.goal !== undefined && !goalText) throw new Error('update_research_application goal must be non-empty text')
+    if (args.ticker !== undefined && (typeof args.ticker !== 'string' || !/^\d{6}$/.test(args.ticker))) throw new Error('update_research_application ticker must be a six-digit code')
+    if (args.report_urls !== undefined && (!Array.isArray(args.report_urls) || !args.report_urls.every((item) => typeof item === 'string' && item.trim()))) {
+      throw new Error('update_research_application report_urls must be a string array')
+    }
+    const stringList = (value: unknown, name: string): string[] | undefined => {
+      if (value === undefined) return undefined
+      if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && item.trim())) throw new Error(`update_research_application ${name} must be non-empty strings`)
+      return value.map((item) => item.trim())
+    }
+    const agreements = stringList(args.agreements, 'agreements')
+    const rules = stringList(args.rules, 'rules')
+    let pages: ResearchPageSpec[] | undefined
+    if (args.pages !== undefined) {
+      if (!Array.isArray(args.pages)) throw new Error('update_research_application pages must be an array')
+      pages = args.pages.map((page) => {
+        if (!isObject(page) || typeof page.page_id !== 'string' || !page.page_id.trim() || typeof page.title !== 'string' || !page.title.trim()) {
+          throw new Error('update_research_application pages require page_id and title')
+        }
+        const sections = page.sections === undefined ? ['goal', 'summary'] : stringList(page.sections, 'page sections')
+        return { pageId: page.page_id.trim(), route: '/', title: page.title.trim(), sections: sections ?? ['goal', 'summary'] }
+      })
+    }
+    if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim())) throw new Error('update_research_application name must be non-empty text')
+    if (args.interval_ms !== undefined && (typeof args.interval_ms !== 'number' || !Number.isInteger(args.interval_ms) || args.interval_ms < 5_000 || args.interval_ms > 86_400_000)) {
+      throw new Error('update_research_application interval_ms is out of range')
+    }
+    const existing = loadResearchGoal(this.projectDir)
+    if (goalText || args.ticker !== undefined || args.report_urls !== undefined) {
+      const statement = goalText || existing?.statement
+      if (!statement) throw new Error('update_research_application requires a research goal')
+      setResearchGoal(this.projectDir, {
+        statement,
+        ...(typeof args.ticker === 'string' ? { ticker: args.ticker } : {}),
+        ...(Array.isArray(args.report_urls) ? { reportUrls: args.report_urls.filter((item): item is string => typeof item === 'string') } : {}),
+        updatedBy: 'agent',
+      })
+    }
+    if (!loadResearchGoal(this.projectDir)) throw new Error('update_research_application requires a research goal')
+    for (const text of agreements ?? []) addResearchAgreement(this.projectDir, { text, source: 'agent' })
+    const shaped = shapeResearchApplication(this.projectDir, {
+      ...(typeof args.name === 'string' ? { name: args.name } : {}),
+      ...(pages ? { pages } : {}),
+      ...(rules ? { rules } : {}),
+      ...(typeof args.interval_ms === 'number' ? { intervalMs: args.interval_ms } : {}),
+    })
+    const application = marketResearchApplicationFor(this.projectDir, {
+      providers: this.researchProviders(),
+      onAgentRequest: (request) => Promise.resolve(this.enqueueResearchAgentRun(request)),
+    })
+    const run = await application.runCycle('agent')
+    application.startSchedule()
+    const goal = loadResearchGoal(this.projectDir)
+    if (!goal) throw new Error('research goal disappeared before context writeback')
+    const context = this.commitResearchContext(researchContextBody(goal, run), `research-goal:${goal.revision}:${run.runId}`)
+    return toJsonValue({
+      goal: {
+        goalId: goal.goalId,
+        statement: goal.statement,
+        ticker: goal.ticker ?? null,
+        revision: goal.revision,
+        agreements: goal.agreements.map((item) => item.text),
+      },
+      application: {
+        appId: shaped.appId,
+        versionId: shaped.versionId,
+        versionNumber: shaped.versionNumber,
+        name: shaped.name,
+        pages: shaped.pages,
+        rules: shaped.rules,
+        shapedBy: shaped.shapedBy,
+      },
+      run: {
+        runId: run.runId,
+        status: run.status,
+        trigger: run.trigger,
+        summary: run.summary,
+        missing: run.missing,
+        pageUrl: run.pageUrl ?? null,
+        pageFileUrl: run.pageFileUrl,
+      },
+      context: { entryId: context.entryId, revision: context.revision },
+      instruction: 'The human reads the application page. Do not replace that page with a chat-only summary.',
+    }) as JsonObject
   }
 
   private async marketResearchTool(args: unknown): Promise<JsonObject> {
