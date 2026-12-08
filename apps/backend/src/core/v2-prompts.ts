@@ -31,10 +31,12 @@ export function renderReferencedOrganizerPrompt(schema: object, version: 2 | 3 |
 }
 
 const ownPlaylistLibraryBlock = /^<!-- capybara:own-playlist-library -->\r?\n([\s\S]*?)^<!-- \/capybara:own-playlist-library -->\r?\n(?:\r?\n)?/gm
+const quantityAnswerBlock = /^<!-- capybara:quantity-answer -->\r?\n([\s\S]*?)^<!-- \/capybara:quantity-answer -->\r?\n(?:\r?\n)?/gm
 
-/** Keep the AppWorld playlist hint out of a prompt unless that run asked for it. */
+/** Keep AppWorld-only hints out of a prompt unless that run asked for them. */
 export function withOwnPlaylistLibrary(content: string, show: boolean): string {
-  return content.replace(ownPlaylistLibraryBlock, (_match, text: string) => show ? `${text}\n` : '')
+  const keep = (_match: string, text: string) => show ? `${text}\n` : ''
+  return content.replace(ownPlaylistLibraryBlock, keep).replace(quantityAnswerBlock, keep)
 }
 
 /** One pass substitution: inserted data is never parsed as a template. */

@@ -27,6 +27,10 @@ description: Solve stateful AppWorld benchmark tasks through API discovery, auth
 9. Call `apis.supervisor.complete_task()` for action tasks or `apis.supervisor.complete_task(answer=value)` for information tasks.
 10. Finish only after `appworld_execute` returns `completed: true`.
 
+## Answer format
+
+When calling complete_task with an answer, submit only the value the instruction asks for—the number, name, list, or other result itself—not a prose explanation of how you got it. Working notes may go in prints or comments. Prefer a bare scalar or a simple {"answer":"<value>"} wrapper when that matches the asked form. When the instruction does not ask for a value, call complete_task() with no answer.
+
 ## Reconstructing collection changes
 
 When a task describes changes in messages, notes, or search results, first build the complete

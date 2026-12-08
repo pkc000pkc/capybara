@@ -46,4 +46,6 @@ For tasks asking for information:
 apis.supervisor.complete_task(answer=answer_value)
 ```
 
+When calling complete_task with an answer, submit only the value the instruction asks for—the number, name, list, or other result itself—not a prose explanation of how you got it. Working notes may go in prints or comments. Prefer a bare scalar or a simple {"answer":"<value>"} wrapper when that matches the asked form. When the instruction does not ask for a value, call complete_task() with no answer.
+
 The surrounding tool result must report `completed: true` before the Agent returns a completed Loop status.

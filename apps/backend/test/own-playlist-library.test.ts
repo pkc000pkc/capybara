@@ -11,6 +11,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding } from '#p
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 const hint = /search only the user's own playlists/
+const quantityHint = /submit only the value the instruction asks for/
 
 const runtimeData = {
   request_binding: {},
@@ -95,6 +96,21 @@ test('the own-playlist hint stays out of prompts unless the runtime flag is on',
   assert.match(constitutionPrompt(true), hint)
   assert.doesNotMatch(await firstPrompt(), hint)
   assert.match(await firstPrompt({ ownPlaylistLibrary: true }), hint)
+})
+
+test('the quantity-answer hint uses the same AppWorld switch as the playlist hint', async () => {
+  assert.doesNotMatch(renderV2Prompt('runtime', runtimeData), quantityHint)
+  assert.match(renderV2Prompt('runtime', runtimeData, { showOwnPlaylistLibrary: true }), quantityHint)
+  assert.doesNotMatch(renderV2Prompt('child-agent', childData), quantityHint)
+  assert.match(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), quantityHint)
+  assert.doesNotMatch(V2_CONSTITUTION_PROMPT, quantityHint)
+  assert.match(constitutionPrompt(true), quantityHint)
+  assert.doesNotMatch(await firstPrompt(), quantityHint)
+  assert.match(await firstPrompt({ ownPlaylistLibrary: true }), quantityHint)
+  const skill = fs.readFileSync(new URL('../../../examples/appworld/skills/solve-appworld-tasks/SKILL.md', import.meta.url), 'utf8')
+  const workflow = fs.readFileSync(new URL('../../../examples/appworld/skills/solve-appworld-tasks/references/api-workflow.md', import.meta.url), 'utf8')
+  assert.match(skill, quantityHint)
+  assert.match(workflow, quantityHint)
 })
 
 test('only an AppWorld project turns the own-playlist hint on', () => {

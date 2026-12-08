@@ -231,6 +231,7 @@ import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-poli
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
+import { withNormalizedAppworldAnswer } from '#core/answer-normalization'
 import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
@@ -6681,6 +6682,11 @@ export class RuntimeLoop extends Loop {
       }, correlationId)
     }
     if (recordedMcp && isObject(step.detail?.arguments)) request = { ...pendingRequest, arguments: step.detail.arguments }
+    const normalizedAnswer = withNormalizedAppworldAnswer(this.appworldTaskInstruction(), request)
+    if (normalizedAnswer !== request) {
+      request = normalizedAnswer
+      if (!workflowPlanId) this.pendingToolCalls.set(step.id, request)
+    }
     const argumentsValue = toJsonValue(request.arguments)
     const replayed = this.replayParentTakeoverAction(request)
     const startedAt = replayed?.result.startedAt ?? now()
