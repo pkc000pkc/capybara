@@ -531,6 +531,98 @@ export function compileGeneratedWorkflow(
   return { definition, summary }
 }
 
+export const MAX_ASSERT_EXPRESSION_REPAIRS = 3
+
+export const ASSERT_EXPRESSION_REPAIR_INSTRUCTION =
+  'Do not change the original intent of this expression; only rewrite it into valid JSONata; return only the new expression.'
+
+export type WorkflowExpressionOrigin = 'assertion' | 'assertion-input'
+
+export class WorkflowExpressionError extends Error {
+  readonly expression: string
+  readonly detail: string
+  readonly code?: string
+  readonly token?: string
+  origin?: WorkflowExpressionOrigin
+
+  constructor(
+    expression: string,
+    detail: string,
+    extras: { origin?: WorkflowExpressionOrigin; code?: string; token?: string } = {},
+  ) {
+    super(`workflow expression failed: ${detail.replaceAll('\n', '; ')}`)
+    this.name = 'WorkflowExpressionError'
+    this.expression = expression
+    this.detail = detail
+    this.origin = extras.origin
+    this.code = extras.code
+    this.token = extras.token
+  }
+}
+
+/** Readable JSONata failure: code, message, and offending token. Never `[object Object]`. */
+export function describeWorkflowExpressionError(error: unknown): { detail: string; code?: string; token?: string } {
+  const record = typeof error === 'object' && error !== null ? error as Record<string, unknown> : undefined
+  const code = typeof record?.code === 'string' && record.code.trim() ? record.code.trim() : undefined
+  const token = typeof record?.token === 'string' && record.token.trim() && record.token !== '[object Object]'
+    ? record.token.trim()
+    : undefined
+  let message = typeof record?.message === 'string' ? record.message.trim() : ''
+  if ((!message || message === '[object Object]') && error instanceof Error) message = error.message.trim()
+  if (!message || message === '[object Object]') message = ''
+  const lines = [
+    ...(code ? [`code: ${code}`] : []),
+    ...(message ? [`message: ${message}`] : []),
+    ...(token ? [`token: ${token}`] : []),
+  ]
+  return { detail: lines.length > 0 ? lines.join('\n') : 'unknown expression error', code, token }
+}
+
+export function assertExpressionRepairPrompt(expression: string, detail: string): string {
+  return `${expression}\n\n${detail}\n\n${ASSERT_EXPRESSION_REPAIR_INSTRUCTION}`
+}
+
+/** One JSONata expression, optionally wrapped in a single fence. Prose and extra text are rejected. */
+export function extractSingleJsonataExpression(text: string): string | undefined {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const fenced = trimmed.match(/^```(?:[A-Za-z0-9_+-]*)?[ \t]*\r?\n([\s\S]*?)\r?\n?```$/)
+  const body = (fenced ? fenced[1] ?? '' : trimmed).trim()
+  if (!body || body.length > 2000 || body.includes('```')) return undefined
+  try {
+    jsonata(body)
+  } catch {
+    return undefined
+  }
+  return body
+}
+
+export function replaceWorkflowExpression(
+  definition: WorkflowAssertStep,
+  failing: { expression: string; origin?: WorkflowExpressionOrigin },
+  replacement: string,
+): boolean {
+  if (failing.origin === 'assertion') {
+    definition.expression = replacement
+    return true
+  }
+  if (failing.origin === 'assertion-input') return replaceFirstWorkflowExpression(definition.input, failing.expression, replacement)
+  return false
+}
+
+function replaceFirstWorkflowExpression(value: unknown, expression: string, replacement: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => replaceFirstWorkflowExpression(item, expression, replacement))
+  if (!isObject(value)) return false
+  if (Object.keys(value).length === 1 && value.$expr === expression) {
+    value.$expr = replacement
+    return true
+  }
+  for (const item of Object.values(value)) {
+    if (replaceFirstWorkflowExpression(item, expression, replacement)) return true
+  }
+  return false
+}
+
 export async function evaluateWorkflowExpression(
   expression: string,
   input: unknown,
@@ -542,7 +634,9 @@ export async function evaluateWorkflowExpression(
   try {
     return await jsonata(expression).evaluate(input, bindings)
   } catch (error) {
-    throw new Error(`workflow expression failed: ${error instanceof Error ? error.message : String(error)}`)
+    if (error instanceof WorkflowExpressionError) throw error
+    const described = describeWorkflowExpressionError(error)
+    throw new WorkflowExpressionError(expression, described.detail, { code: described.code, token: described.token })
   }
 }
 

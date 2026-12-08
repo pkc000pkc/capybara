@@ -41,9 +41,35 @@ const CHANGE_PREFIXES: Array<[string, ChangeClass]> = [
 
 /** Words that mean "make a new thing", not "act on one that already exists". */
 const INVENT_VERBS: Record<InventFamily, readonly string[]> = {
-  create: ['create', 'creates', 'created', 'creating', '创建', '新建'],
-  add: ['add', 'adds', 'added', 'adding', 'append', 'appends', 'appended', 'appending', 'insert', 'inserts', 'inserted', 'inserting', '添加', '新增'],
-  merge: ['merge', 'merges', 'merged', 'merging', '合并'],
+  create: [
+    'create', 'creates', 'created', 'creating', '创建', '新建',
+    'export', 'exports', 'exported', 'exporting', '导出',
+    'backup', 'backups', '备份',
+    'save', 'saves', 'saved', 'saving', '保存',
+    'store', 'stores', 'stored', 'storing', '存储',
+    'archive', 'archives', 'archived', '归档',
+    'generate', 'generates', 'generated', 'generating', '生成',
+    'produce', 'produces', 'produced',
+    'dump', 'dumps', 'dumped',
+    'draft', 'drafts', 'drafted',
+    'compose', 'composes', 'composed',
+    'build', 'builds', 'built',
+    'prepare', 'prepares', 'prepared',
+    'write', 'writes', 'wrote', 'writing', '写入',
+  ],
+  add: [
+    'add', 'adds', 'added', 'adding', 'append', 'appends', 'appended', 'appending',
+    'insert', 'inserts', 'inserted', 'inserting', '添加', '新增',
+    'attach', 'attaches', 'attached', '附加',
+    'upload', 'uploads', 'uploaded', '上传',
+    'put', 'puts', '放入',
+  ],
+  merge: [
+    'merge', 'merges', 'merged', 'merging', '合并',
+    'combine', 'combines', 'combined', '结合',
+    'join', 'joins', 'joined',
+    'concatenate',
+  ],
 }
 
 /**
@@ -51,9 +77,9 @@ const INVENT_VERBS: Record<InventFamily, readonly string[]> = {
  * existing-resource action it entails. API names do not have to use the same verb.
  */
 const CHANGE_VERBS: Record<ChangeClass, readonly string[]> = {
-  send: ['send', 'sends', 'sent', 'sending', 'reply', 'replies', 'replied', 'replying', 'respond', 'responds', 'responded', 'responding', 'answer', 'answers', 'answered', 'return', 'returns', 'returned', 'returning', 'pay', 'pays', 'paid', 'paying', 'repay', 'refund', 'reimburse', 'transfer', 'transfers', 'transferred', 'message', 'text', 'email', '发送', '回复', '退回', '还款'],
-  update: ['update', 'updates', 'updated', 'updating', 'edit', 'edits', 'edited', 'editing', 'modify', 'modifies', 'modified', 'modifying', 'write', 'writes', 'wrote', 'writing', 'move', 'moves', 'moved', 'moving', 'disable', 'disables', 'disabled', 'disabling', 'enable', 'enables', 'enabled', 'enabling', 'mark', 'marks', 'marked', 'marking', 'done', 'fix', 'fixes', 'fixed', 'change', 'changes', 'changed', 'changing', 'set', 'sets', 'rename', 'renames', 'renamed', 'turn', 'turns', '更新', '修改', '编辑', '写入', '移动', '禁用', '完成'],
-  delete: ['delete', 'deletes', 'deleted', 'deleting', 'remove', 'removes', 'removed', 'removing', 'uninstall', 'uninstalls', 'uninstalling', 'cancel', 'cancels', 'canceled', 'cancelled', '删除', '移除', '取消'],
+  send: ['send', 'sends', 'sent', 'sending', 'reply', 'replies', 'replied', 'replying', 'respond', 'responds', 'responded', 'responding', 'answer', 'answers', 'answered', 'return', 'returns', 'returned', 'returning', 'pay', 'pays', 'paid', 'paying', 'repay', 'refund', 'reimburse', 'transfer', 'transfers', 'transferred', 'message', 'text', 'email', 'forward', 'forwards', 'forwarded', '转发', 'share', 'shares', 'shared', '分享', 'notify', 'remind', '发送', '回复', '退回', '还款'],
+  update: ['update', 'updates', 'updated', 'updating', 'edit', 'edits', 'edited', 'editing', 'modify', 'modifies', 'modified', 'modifying', 'write', 'writes', 'wrote', 'writing', 'move', 'moves', 'moved', 'moving', 'disable', 'disables', 'disabled', 'disabling', 'enable', 'enables', 'enabled', 'enabling', 'mark', 'marks', 'marked', 'marking', 'done', 'fix', 'fixes', 'fixed', 'change', 'changes', 'changed', 'changing', 'set', 'sets', 'rename', 'renames', 'renamed', 'turn', 'turns', 'export', 'exports', 'exported', 'exporting', '导出', 'save', 'saves', 'saved', 'saving', '保存', 'backup', 'backups', '备份', 'store', 'stores', 'stored', 'storing', '存储', 'overwrite', 'overwrites', '覆盖', 'replace', 'replaces', 'replaced', '替换', 'rewrite', 'revise', 'increase', 'decrease', 'raise', 'lower', 'rate', 'rated', 'rating', 'organize', 'arrange', 'sort', 'adjust', 'assign', 'apply', 'label', 'star', 'restore', 'reset', '更新', '修改', '编辑', '写入', '移动', '禁用', '完成'],
+  delete: ['delete', 'deletes', 'deleted', 'deleting', 'remove', 'removes', 'removed', 'removing', 'uninstall', 'uninstalls', 'uninstalling', 'cancel', 'cancels', 'canceled', 'cancelled', 'terminate', 'terminates', 'terminated', 'terminating', '注销', 'deactivate', 'erase', 'wipe', 'clear', 'discard', 'drop', 'trash', 'purge', 'cleanup', '删除', '移除', '取消'],
   like: ['like', 'likes', 'liked', 'liking', 'favorite', 'favourite', 'favorited', 'favourited'],
   run: ['run', 'runs', 'ran', 'running', 'execute', 'executes', 'executed', 'executing', '运行', '执行'],
   install: ['install', 'installs', 'installing', '安装'],

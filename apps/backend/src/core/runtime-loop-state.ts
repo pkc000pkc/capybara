@@ -121,6 +121,7 @@ export interface RuntimeCheckpoint {
   workflows?: RuntimeWorkflowsState
   toolRound: number
   continuationRound: number
+  assertExpressionRepairs?: number
   loopIteration?: number
   loopVariableBaseline?: RuntimeVariables
   usage: LlmUsage
@@ -172,6 +173,7 @@ export interface RuntimeLoopState {
   assistantCounter: number
   toolRound: number
   continuationRound: number
+  assertExpressionRepairs?: number
   loopIteration?: number
   loopVariableBaseline?: RuntimeVariables
   runUsage: LlmUsage

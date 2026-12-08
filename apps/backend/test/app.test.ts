@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import type { FastifyInstance } from 'fastify'
 
@@ -18,6 +19,10 @@ import {
 } from '#core/runtime-loop'
 import type { SkillPreview } from '#core/skills/skill-marketplace'
 import { LlmRequestError, type LlmChatRequest, type LlmChatResponse } from '#util/llm'
+import {
+  ASSERT_EXPRESSION_REPAIR_INSTRUCTION,
+  assertExpressionRepairPrompt,
+} from '#core/workflows/generated-workflow'
 import type {
   CommandPayloadMap,
   CommandType,
@@ -4144,4 +4149,291 @@ test('SQLite session restore refreshes active Skills but reloads references only
     await secondApp.close()
     fs.rmSync(projectDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
+})
+
+const ASSERT_REPAIR_USER_TEXT = 'ASSERT_REPAIR_USER_MARKER check the inventory expression.'
+const BROKEN_ASSERT_EXPRESSION = 'input["result"]["output"].startswith("TOTAL_FILES: 31")'
+const READABLE_STARTSWITH_ERROR = [
+  'code: T1006',
+  'message: Attempted to invoke a non-function',
+  'token: startswith',
+].join('\n')
+
+function isAssertRepairRequest(request: { messages: LlmChatRequest['messages'] }): boolean {
+  return request.messages.length === 1
+    && request.messages[0]?.role === 'user'
+    && request.messages[0].content.includes(ASSERT_EXPRESSION_REPAIR_INSTRUCTION)
+}
+
+function assertRepairBudget(projectDir: string): number {
+  const db = new DatabaseSync(path.join(projectDir, '.capybara', 'sessions.sqlite'), { readOnly: true })
+  try {
+    const rows = db.prepare(
+      `SELECT reported_total AS reportedTotal FROM runtime_model_budget_attempts WHERE role = 'assert_repair'`,
+    ).all() as Array<{ reportedTotal: number | null }>
+    return rows.reduce((sum, row) => sum + (row.reportedTotal ?? 0), 0)
+  } finally {
+    db.close()
+  }
+}
+
+function workflowAssertModel(steps: unknown[], repair: (request: LlmChatRequest, attempt: number) => string) {
+  const requests: LlmChatRequest[] = []
+  let mainCalls = 0
+  const llm = fakeLlm(async (request) => {
+    const recorded: LlmChatRequest = {
+      messages: request.messages.map((message) => ({ role: message.role, content: message.content })),
+      model: request.model,
+      tools: request.tools,
+      responseFormat: request.responseFormat,
+    }
+    requests.push(recorded)
+    if (isAssertRepairRequest(recorded)) {
+      const attempt = requests.filter(isAssertRepairRequest).length
+      assert.ok(attempt <= 3, `assertion repair exceeded 3 calls (${attempt})`)
+      return {
+        provider: 'custom' as const,
+        model: 'test-model',
+        text: repair(recorded, attempt),
+        finishReason: 'stop',
+        usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
+        raw: {},
+      }
+    }
+    mainCalls += 1
+    const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 }
+    if (mainCalls === 1) {
+      return {
+        provider: 'custom' as const,
+        model: 'test-model',
+        text: '',
+        toolCalls: [{ id: 'load-assert-tools', name: 'load_resources', arguments: { ids: ['project-files:list_files'] } }],
+        finishReason: 'tool_calls',
+        usage,
+        raw: {},
+      }
+    }
+    if (mainCalls === 2) {
+      return {
+        provider: 'custom' as const,
+        model: 'test-model',
+        text: '',
+        toolCalls: [{
+          id: 'execute-assert-workflow',
+          name: 'execute_workflow',
+          arguments: { version: 1, goal: 'List documents and check the inventory expression.', steps },
+        }],
+        finishReason: 'tool_calls',
+        usage,
+        raw: {},
+      }
+    }
+    return {
+      provider: 'custom' as const,
+      model: 'test-model',
+      text: JSON.stringify({ status: 'completed', content: 'The assertion workflow finished.' }),
+      finishReason: 'stop',
+      usage,
+      raw: {},
+    }
+  })
+  return { llm, requests }
+}
+
+function inventorySteps(expression: string, input: unknown = { $ref: 'steps.list_documents.output' }) {
+  return [
+    {
+      id: 'list_documents',
+      type: 'tool',
+      tool: 'project-files:list_files',
+      arguments: { path: 'test-docs', recursive: false, max_entries: 100 },
+    },
+    { id: 'assert_inventory', type: 'assert', input, expression },
+  ]
+}
+
+function expectIsolatedRepair(request: LlmChatRequest, expression: string, detail: string) {
+  assert.deepEqual(request.messages.map((message) => message.role), ['user'])
+  assert.equal(request.tools, undefined)
+  assert.equal(request.model, 'test-model')
+  assert.equal(request.messages[0]?.content, assertExpressionRepairPrompt(expression, detail))
+  assert.equal(request.messages[0]?.content.includes(ASSERT_REPAIR_USER_TEXT), false)
+  assert.equal(request.messages[0]?.content.includes('test-docs'), false)
+  assert.equal(request.messages[0]?.content.includes('[object Object]'), false)
+  assert.equal(request.messages[0]?.content.includes('jsonata.js'), false)
+  assert.match(request.messages[0]?.content ?? '', /token: startswith|not a single JSONata expression/)
+}
+
+function listFileStarts(client: RuntimeClient, start: number): number {
+  return client.events.slice(start).filter((event) =>
+    event.type === 'tool.call.started' && event.payload.toolName === 'list_files').length
+}
+
+test('an assertion expression runtime error is repaired in an isolated call and continues that node', async () => {
+  const { llm, requests } = workflowAssertModel(inventorySteps(BROKEN_ASSERT_EXPRESSION), () => 'true')
+  await withRuntime(async (client, projectDir) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-repair',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    await client.waitFor('run.state.changed', (event) => event.payload.status === 'completed', start)
+    const repairs = requests.filter(isAssertRepairRequest)
+    assert.equal(repairs.length, 1)
+    expectIsolatedRepair(repairs[0]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    const mainTurns = requests.filter((request) => !isAssertRepairRequest(request))
+    assert.equal(mainTurns.at(-1)?.messages.some((message) => message.content.includes(ASSERT_EXPRESSION_REPAIR_INSTRUCTION)), false)
+    assert.equal(mainTurns.at(-1)?.messages.some((message) => message.content.includes(ASSERT_REPAIR_USER_TEXT)), true)
+    assert.equal(listFileStarts(client, start), 1)
+    const workflow = client.events.slice(start).filter((event): event is EventOf<'runtime.workflows.updated'> =>
+      event.type === 'runtime.workflows.updated').at(-1)?.payload.items.at(-1)
+    assert.equal(workflow?.status, 'completed')
+    assert.equal(workflow?.nodes.find((node) => node.id === 'list_documents')?.status, 'completed')
+    assert.equal(workflow?.nodes.find((node) => node.id === 'assert_inventory')?.status, 'completed')
+    const snapshotIndex = client.events.length
+    client.send('runtime.snapshot.get', {})
+    const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)
+    const assertStep = snapshot.payload.timeline.steps.find((step) => step.detail?.workflowSourceStepId === 'assert_inventory')
+    const definition = assertStep?.detail?.definition
+    assert.ok(definition && typeof definition === 'object' && !Array.isArray(definition))
+    assert.equal(definition.id, 'assert_inventory')
+    assert.equal(definition.expression, 'true')
+    assert.deepEqual(definition.input, { $ref: 'steps.list_documents.output' })
+    assert.equal(snapshot.payload.conversation.messages.some((message) =>
+      message.content.some((part) => part.text.includes(ASSERT_EXPRESSION_REPAIR_INSTRUCTION))), false)
+    const completed = client.events.slice(start).filter((event): event is EventOf<'chat.assistant.completed'> =>
+      event.type === 'chat.assistant.completed')
+    assert.equal(completed.at(-1)?.payload.usage?.totalTokens, 56)
+    assert.equal(assertRepairBudget(projectDir), 11)
+  }, { llm })
+})
+
+test('an assertion input expression runtime error is repaired without rerunning earlier nodes', async () => {
+  const { llm, requests } = workflowAssertModel(inventorySteps('true', { $expr: BROKEN_ASSERT_EXPRESSION }), () => '$count(steps) >= 0')
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-input-expression-repair',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    await client.waitFor('run.state.changed', (event) => event.payload.status === 'completed', start)
+    const repairs = requests.filter(isAssertRepairRequest)
+    assert.equal(repairs.length, 1)
+    expectIsolatedRepair(repairs[0]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    assert.equal(listFileStarts(client, start), 1)
+    const snapshotIndex = client.events.length
+    client.send('runtime.snapshot.get', {})
+    const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)
+    const definition = snapshot.payload.timeline.steps.find((step) => step.detail?.workflowSourceStepId === 'assert_inventory')?.detail?.definition
+    assert.ok(definition && typeof definition === 'object' && !Array.isArray(definition))
+    assert.equal(definition.id, 'assert_inventory')
+    assert.equal(definition.expression, 'true')
+    assert.deepEqual(definition.input, { $expr: '$count(steps) >= 0' })
+  }, { llm })
+})
+
+test('three failed assertion expression regenerations end the task', async () => {
+  const { llm, requests } = workflowAssertModel(inventorySteps(BROKEN_ASSERT_EXPRESSION), (_request, attempt) =>
+    attempt === 1 ? 'Please rewrite it yourself.' : BROKEN_ASSERT_EXPRESSION)
+  await withRuntime(async (client, projectDir) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-repair-exhausted',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const failed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'failed', start)
+    assert.equal(failed.payload.failure?.code, 'WORKFLOW_ASSERT_FAILED')
+    assert.match(failed.payload.failure?.message ?? '', /T1006/)
+    assert.match(failed.payload.failure?.message ?? '', /Attempted to invoke a non-function/)
+    assert.match(failed.payload.failure?.message ?? '', /startswith/)
+    assert.equal((failed.payload.failure?.message ?? '').includes('[object Object]'), false)
+    const repairs = requests.filter(isAssertRepairRequest)
+    assert.equal(repairs.length, 3)
+    expectIsolatedRepair(repairs[0]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    expectIsolatedRepair(repairs[1]!, BROKEN_ASSERT_EXPRESSION, 'message: model response was not a single JSONata expression')
+    expectIsolatedRepair(repairs[2]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    assert.equal(repairs.every((request) => request.messages.every((message) => !message.content.includes(ASSERT_REPAIR_USER_TEXT))), true)
+    assert.equal(listFileStarts(client, start), 1)
+    assert.equal(assertRepairBudget(projectDir), 33)
+    const snapshotIndex = client.events.length
+    client.send('runtime.snapshot.get', {})
+    const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)
+    assert.equal(snapshot.payload.conversation.messages.some((message) =>
+      message.content.some((part) => part.text.includes(ASSERT_EXPRESSION_REPAIR_INSTRUCTION))), false)
+  }, { llm })
+})
+
+test('a false assertion is not regenerated and still ends the task', async () => {
+  const { llm, requests } = workflowAssertModel(inventorySteps('false'), () => {
+    throw new Error('false assertion must not be regenerated')
+  })
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-false',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const failed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'failed', start)
+    assert.equal(failed.payload.failure?.code, 'WORKFLOW_ASSERT_FAILED')
+    assert.match(failed.payload.failure?.message ?? '', /workflow assertion failed: false/)
+    assert.equal(requests.filter(isAssertRepairRequest).length, 0)
+    assert.equal(listFileStarts(client, start), 1)
+  }, { llm })
+})
+
+test('a repaired assertion that evaluates to false ends the task without another regeneration', async () => {
+  const { llm, requests } = workflowAssertModel(inventorySteps(BROKEN_ASSERT_EXPRESSION), () => 'false')
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-repaired-false',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const failed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'failed', start)
+    assert.equal(failed.payload.failure?.code, 'WORKFLOW_ASSERT_FAILED')
+    assert.match(failed.payload.failure?.message ?? '', /workflow assertion failed: false/)
+    assert.equal(requests.filter(isAssertRepairRequest).length, 1)
+    expectIsolatedRepair(requests.filter(isAssertRepairRequest)[0]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    assert.equal(listFileStarts(client, start), 1)
+  }, { llm })
+})
+
+test('a filter expression runtime error is not sent through assertion repair', async () => {
+  const steps = [
+    {
+      id: 'list_documents',
+      type: 'tool',
+      tool: 'project-files:list_files',
+      arguments: { path: 'test-docs', recursive: false, max_entries: 100 },
+    },
+    {
+      id: 'filter_target',
+      type: 'filter',
+      input: { $ref: 'steps.list_documents.output.entries' },
+      expression: 'path.startswith("release")',
+    },
+  ]
+  const { llm, requests } = workflowAssertModel(steps, () => {
+    throw new Error('filter expressions must not be regenerated')
+  })
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'filter-expression-runtime-error',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const failed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'failed', start)
+    assert.equal(failed.payload.failure?.code, 'WORKFLOW_FILTER_FAILED')
+    assert.match(failed.payload.failure?.message ?? '', /T1006/)
+    assert.match(failed.payload.failure?.message ?? '', /startswith/)
+    assert.equal((failed.payload.failure?.message ?? '').includes('[object Object]'), false)
+    assert.equal(requests.filter(isAssertRepairRequest).length, 0)
+    assert.equal(listFileStarts(client, start), 1)
+  }, { llm })
 })

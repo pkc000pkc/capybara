@@ -16,7 +16,7 @@ export interface ModelBudgetLimits {
   maxAttempts: number
 }
 export type ModelTokenCounter = (input: LlmAttemptInput) => number | undefined
-export type ModelBudgetRole = 'main' | 'planning' | 'organize' | 'normalize' | 'reflection' | 'recall' | 'parent_merge' | 'dream' | 'hook' | 'child_host'
+export type ModelBudgetRole = 'main' | 'planning' | 'organize' | 'normalize' | 'reflection' | 'recall' | 'parent_merge' | 'dream' | 'hook' | 'child_host' | 'assert_repair'
 const DEFAULT_LIMITS: ModelBudgetLimits = { maxTokens: 1_000_000, maxAttempts: 128 }
 export { DEFAULT_LIMITS as DEFAULT_MODEL_BUDGET }
 

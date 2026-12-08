@@ -130,13 +130,20 @@ import {
   filterWorkflowItems,
   transformWorkflowItems,
   assertWorkflowValue,
+  assertExpressionRepairPrompt,
   compileGeneratedWorkflow,
+  extractSingleJsonataExpression,
   needsWorkflowOutput,
+  replaceWorkflowExpression,
   resolveWorkflowValue,
   workflowCondition,
+  MAX_ASSERT_EXPRESSION_REPAIRS,
+  WorkflowExpressionError,
   type GeneratedWorkflowDefinition,
   type GeneratedWorkflowStep,
+  type WorkflowAssertStep,
   type WorkflowExecutionData,
+  type WorkflowExpressionOrigin,
   type WorkflowAlignStep,
   type WorkflowJoinStep,
   type WorkflowParseStep,
@@ -695,6 +702,7 @@ export class RuntimeLoop extends Loop {
   private workflowData = new Map<string, WorkflowExecutionData>()
   private toolRound = 0
   private continuationRound = 0
+  private assertExpressionRepairs = 0
   private runUsage: LlmUsage = {}
   private variables = { revision: 1, value: clone(INITIAL_VARIABLES) }
   private loopIteration = 0
@@ -1402,6 +1410,7 @@ export class RuntimeLoop extends Loop {
       assistantCounter: this.assistantCounter,
       toolRound: this.toolRound,
       continuationRound: this.continuationRound,
+      assertExpressionRepairs: this.assertExpressionRepairs,
       loopIteration: this.loopIteration,
       loopVariableBaseline: this.loopVariableBaseline,
       runUsage: this.runUsage,
@@ -1934,6 +1943,7 @@ export class RuntimeLoop extends Loop {
     this.assistantCounter = state.assistantCounter
     this.toolRound = state.toolRound
     this.continuationRound = state.continuationRound
+    this.assertExpressionRepairs = state.assertExpressionRepairs ?? 0
     this.loopIteration = state.loopIteration ?? 0
     this.runUsage = clone(state.runUsage)
     this.reflectionRecordId = state.reflectionRecordId
@@ -3026,6 +3036,7 @@ export class RuntimeLoop extends Loop {
     this.workflows = { revision: this.workflowRevision, items: [] }
     this.toolRound = 0
     this.continuationRound = 0
+    this.assertExpressionRepairs = 0
     this.runUsage = {}
     this.loopIteration = 0
     const latestContext = this.pendingContextRevisionId ?? this.contextItems.at(-1)?.id
@@ -3622,6 +3633,7 @@ export class RuntimeLoop extends Loop {
     this.workflowRevision = this.workflows.revision
     this.toolRound = checkpoint.toolRound
     this.continuationRound = checkpoint.continuationRound
+    this.assertExpressionRepairs = checkpoint.assertExpressionRepairs ?? 0
     this.mcp.restoreState(checkpoint.mcp)
     this.mcpActiveToolIds.clear()
     for (const id of checkpoint.mcp?.activeToolIds ?? checkpoint.tools.filter(tool => tool.origin?.type === 'mcp').map(tool => tool.id)) this.mcpActiveToolIds.add(id)
@@ -4394,17 +4406,132 @@ export class RuntimeLoop extends Loop {
         this.updateWorkflowNode(planId, sourceStepId, { status: 'skipped', completedAt: now(), durationMs: Date.now() - started }, correlationId)
         return
       }
-      const input = await resolveWorkflowValue(definition.input, data)
-      const passed = await assertWorkflowValue(input, definition.expression, data)
-      if (!passed) throw new Error(`workflow assertion failed: ${definition.expression}`)
+      let outcome = await this.tryWorkflowAssertion(definition, data)
+      while (!outcome.ok && outcome.kind === 'expression') {
+        if (this.assertExpressionRepairs >= MAX_ASSERT_EXPRESSION_REPAIRS) throw outcome.error
+        this.assertExpressionRepairs += 1
+        const replacement = await this.regenerateAssertExpression(outcome.error, step, correlationId)
+        if (!replacement || !replaceWorkflowExpression(definition, outcome.error, replacement)) {
+          outcome = {
+            ok: false,
+            kind: 'expression',
+            error: new WorkflowExpressionError(
+              outcome.error.expression,
+              'message: model response was not a single JSONata expression',
+              { origin: outcome.error.origin },
+            ),
+          }
+          continue
+        }
+        step.detail = {
+          ...(step.detail ?? {}),
+          expression: definition.expression,
+          definition: toJsonValue(definition),
+          assertExpressionRepairs: this.assertExpressionRepairs,
+        }
+        outcome = await this.tryWorkflowAssertion(definition, data)
+      }
+      if (!outcome.ok) throw outcome.error
       const artifact = this.createArtifact('workflow-result', `Workflow assertion result · ${sourceStepId}`, { passed: true, expression: definition.expression }, correlationId)
       data.steps[sourceStepId] = { status: 'completed', output: { passed: true } }
-      step.detail = { ...(step.detail ?? {}), expression: definition.expression, resultArtifactId: artifact.id, resultPreview: artifact.preview }
+      step.detail = { ...(step.detail ?? {}), expression: definition.expression, definition: toJsonValue(definition), resultArtifactId: artifact.id, resultPreview: artifact.preview }
       this.updateWorkflowNode(planId, sourceStepId, { status: 'completed', outputArtifactId: artifact.id, completedAt: now(), durationMs: Date.now() - started }, correlationId)
     } catch (error) {
+      if (!(error instanceof RuntimeStageError)) {
+        this.failGeneratedWorkflow(planId, sourceStepId, error, correlationId)
+        const message = error instanceof Error ? error.message : String(error)
+        throw new RuntimeStageError('workflow_execution', 'WORKFLOW_ASSERT_FAILED', message === '[object Object]' ? 'workflow expression failed: unknown expression error' : message)
+      }
       this.failGeneratedWorkflow(planId, sourceStepId, error, correlationId)
-      throw new RuntimeStageError('workflow_execution', 'WORKFLOW_ASSERT_FAILED', error instanceof Error ? error.message : String(error))
+      throw error
     }
+  }
+
+  private async tryWorkflowAssertion(
+    definition: WorkflowAssertStep,
+    data: WorkflowExecutionData,
+  ): Promise<
+    | { ok: true }
+    | { ok: false; kind: 'fatal'; error: Error }
+    | { ok: false; kind: 'expression'; error: WorkflowExpressionError }
+  > {
+    let input: unknown
+    try {
+      input = await resolveWorkflowValue(definition.input, data)
+    } catch (error) {
+      return this.classifyAssertionError(error, 'assertion-input')
+    }
+    try {
+      const passed = await assertWorkflowValue(input, definition.expression, data)
+      if (!passed) return { ok: false, kind: 'fatal', error: new Error(`workflow assertion failed: ${definition.expression}`) }
+      return { ok: true }
+    } catch (error) {
+      return this.classifyAssertionError(error, 'assertion')
+    }
+  }
+
+  private classifyAssertionError(
+    error: unknown,
+    origin: WorkflowExpressionOrigin,
+  ): { ok: false; kind: 'fatal'; error: Error } | { ok: false; kind: 'expression'; error: WorkflowExpressionError } {
+    if (error instanceof WorkflowExpressionError) {
+      error.origin = origin
+      return { ok: false, kind: 'expression', error }
+    }
+    return { ok: false, kind: 'fatal', error: error instanceof Error ? error : new Error(String(error)) }
+  }
+
+  /**
+   * Isolated rewrite of one failing assertion expression. The request contains
+   * only that expression, its readable error, and the fixed instruction.
+   */
+  private async regenerateAssertExpression(
+    error: WorkflowExpressionError,
+    step: TimelineStep,
+    correlationId: string,
+  ): Promise<string | undefined> {
+    this.refreshProjectLlm()
+    const content = assertExpressionRepairPrompt(error.expression, error.detail)
+    const request: LlmChatRequest = {
+      messages: [{ role: 'user', content }],
+      model: this.llm.getConfig().model,
+      responseFormat: 'text',
+      maxTokens: 256,
+    }
+    const llm = this.meteredLlm('assert_repair', this.llm, {
+      requestId: `${step.id}:assert-expression-repair:${this.assertExpressionRepairs}`,
+    })
+    const config = llm.getConfig()
+    const requestArtifact = this.createArtifact('model-request', `Assertion expression repair · ${this.assertExpressionRepairs}`, {
+      provider: config.provider,
+      protocol: config.protocol,
+      model: request.model ?? config.model,
+      messages: request.messages,
+      isolatedFromConversation: true,
+    }, correlationId)
+    let response: LlmChatResponse
+    try {
+      response = await llm.chat(request)
+    } catch (callError) {
+      throw this.modelInvocationError(callError)
+    }
+    this.addUsage(response.usage)
+    const expression = extractSingleJsonataExpression(response.text)
+    const responseArtifact = this.createArtifact('model-response', `Assertion expression repair · ${this.assertExpressionRepairs}`, {
+      provider: response.provider,
+      model: response.model,
+      text: response.text,
+      expression: expression ?? null,
+      usage: response.usage ?? {},
+      requestArtifactId: requestArtifact.id,
+    }, correlationId)
+    step.detail = {
+      ...(step.detail ?? {}),
+      assertExpressionRepairs: this.assertExpressionRepairs,
+      assertExpressionRepairRequestArtifactId: requestArtifact.id,
+      assertExpressionRepairResponseArtifactId: responseArtifact.id,
+    }
+    return expression
   }
 
   private async executeWorkflowSchemaNode(step: TimelineStep, correlationId: string): Promise<void> {
@@ -9460,6 +9587,7 @@ export class RuntimeLoop extends Loop {
       workflows: clone(this.workflows),
       toolRound: this.toolRound,
       continuationRound: this.continuationRound,
+      assertExpressionRepairs: this.assertExpressionRepairs,
       loopIteration: this.loopIteration,
       loopVariableBaseline: clone(this.loopVariableBaseline),
       usage: clone(this.runUsage),
