@@ -46,4 +46,6 @@ For tasks asking for information:
 apis.supervisor.complete_task(answer=answer_value)
 ```
 
+When the user instruction asks for a quantity (how much, how many, a total, an amount, a count, or a sum), the answer argument to complete_task must be only the bare scalar, such as 42 or "42", not a prose explanation of how it was computed. Working notes, breakdowns, and reasoning may go in prints or comments; they must not be the answer value. If a JSON wrapper is used, prefer {"answer":"<number>"} with a numeric string, still not prose. When the instruction does not ask for a value, call complete_task() with no answer and do not invent one.
+
 The surrounding tool result must report `completed: true` before the Agent returns a completed Loop status.

@@ -27,6 +27,10 @@ description: Solve stateful AppWorld benchmark tasks through API discovery, auth
 9. Call `apis.supervisor.complete_task()` for action tasks or `apis.supervisor.complete_task(answer=value)` for information tasks.
 10. Finish only after `appworld_execute` returns `completed: true`.
 
+## Quantity answers
+
+When the user instruction asks for a quantity (how much, how many, a total, an amount, a count, or a sum), the answer argument to complete_task must be only the bare scalar, such as 42 or "42", not a prose explanation of how it was computed. Working notes, breakdowns, and reasoning may go in prints or comments; they must not be the answer value. If a JSON wrapper is used, prefer {"answer":"<number>"} with a numeric string, still not prose. When the instruction does not ask for a value, call complete_task() with no answer and do not invent one.
+
 ## Reconstructing collection changes
 
 When a task describes changes in messages, notes, or search results, first build the complete
