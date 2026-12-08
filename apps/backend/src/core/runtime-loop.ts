@@ -10568,6 +10568,7 @@ export class RuntimeLoop extends Loop {
       (tool.name !== 'submit_branch_evidence' || this.taskControl.branchBlocks?.some(block =>
         block.evidenceRequest?.sourceKinds.some(kind => ['tool', 'memory', 'child-agent'].includes(kind)))) &&
       (tool.name !== 'delegate_task' ? (!this.childReadOnly || CHILD_READABLE_RESOURCE_TOOLS.has(tool.name)) : this.childAgentEnabled && !this.childAgentMode) &&
+      (tool.name !== 'update_research_application' || this.researchApplicationToolVisible()) &&
       (tool.name !== 'manage_application' || this.applicationHost !== undefined) &&
       (tool.name !== 'browser_action' || this.browserHost !== undefined)
     )).map(({
@@ -13510,6 +13511,19 @@ export class RuntimeLoop extends Loop {
     }) as JsonObject
     this.browserReadHistory.set(normalizedUrl, { status: 'succeeded', output })
     return output
+  }
+
+  /** Keep the research application tool out of unrelated runs. Its schema is large enough to crowd a full context budget. */
+  private researchApplicationToolVisible(): boolean {
+    try {
+      if (loadResearchGoal(this.projectDir)) return true
+    } catch {
+      return false
+    }
+    const recent = this.messages.filter((message) => message.role === 'user').slice(-4)
+      .map((message) => message.content.map((part) => part.text).join('\n'))
+      .join('\n')
+    return /update_research_application|行情|研究目标|市场研究|market[-_ ]research|\b\d{6}\b/iu.test(recent)
   }
 
   private researchProviders(): MarketResearchProviders {
