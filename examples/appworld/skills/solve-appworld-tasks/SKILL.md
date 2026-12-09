@@ -72,7 +72,7 @@ For each requirement, record only what that sentence says:
 - Target: which records or result the sentence is about.
 - Condition: what must be true. Copy the instruction's wording. Do not recast it into a stored category.
 - Range: where it starts, where it ends, what is included or excluded, and whether it is limited to the user's own data. Do not add a bound the instruction does not state.
-- Source: where the deciding information comes from. If the instruction names a source, use that source. If it does not, name the source the code will actually use, and decide whether that source can express the instruction.
+- Source: where the deciding information comes from. If the instruction names a source, use that source. If it does not, do not take the source from the code already written, and do not treat the app where the action runs as the source. Before mutating, list every documented place that can supply the relationship or fact named in the instruction, and compare the people or records each place returns. If those lists differ, record the difference. Do not mutate until that comparison is written down.
 - Unchanged: what the instruction says not to change.
 
 The code may already be written. Do not run its changes yet. For each requirement, point at the condition, the loop range, the data source, and the objects that code will change.
@@ -85,7 +85,7 @@ Revise the mismatched part and compare again when any of these is true:
 - The code changes something the instruction says to leave unchanged.
 - The code adds a condition the instruction does not state, and that condition changes the result.
 
-Change state only when every requirement matches. After the change, read the state again and check it against the same instruction requirements. Do not use the code's own condition, or a result printed before the change, as the standard.
+Change state only when every requirement matches. After the change, read the state again and check it against the same instruction requirements. Do not use the code's own condition, or a result printed before the change, as the standard. Rebuild the expected set from the sources listed in that comparison, not from the filter the mutation used.
 
 If the code fails to run, repair only the error that blocks execution. Do not change what the instruction means while repairing it.
 
