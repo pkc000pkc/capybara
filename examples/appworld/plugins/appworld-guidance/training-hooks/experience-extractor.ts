@@ -148,6 +148,115 @@ function correctionText(training) {
   return typeof correction.correctedReasoning === "string" ? normalize(correction.correctedReasoning) : "";
 }
 
+const instructionDecisionBoundary = [
+  "Do not write a cross-task rule that decides which records to keep, which source to read, or whether a condition is conjunctive or disjunctive.",
+  "A variant's keep predicate, source choice, or extra condition must not enter run or project experience.",
+  "Conditions, ranges, sources, and what stays unchanged come only from the current task instruction.",
+  "Operational methods may stay: API discovery, login, pagination, not printing credentials, rereading after mutation, and not blindly repeating non-idempotent writes.",
+  "When the current instruction uses the words, read and as intersection, or as union, and at least or at most as inclusive.",
+  "Playlists stay in the user's own library unless the current instruction asks for public or other people's playlists.",
+].join(" ");
+
+function stripStandingInstructionDecisions(value) {
+  function bare(line) {
+    return line.trim().replace(/^[-*]\s+/, "");
+  }
+
+  function defersToInstruction(line) {
+    return /\b(?:current|this) (?:task )?instruction\b/i.test(line)
+      || /\b(?:named|stated|required|requested) by the instruction\b/i.test(line)
+      || /\bthe instruction (?:names|states|says|requires|asks|specifies|does not)\b/i.test(line);
+  }
+
+  function isScenarioProcedureHeading(line) {
+    const trimmed = bare(line);
+    if (!/^For\s+\S.+:\s*$/.test(trimmed)) return false;
+    if (defersToInstruction(trimmed)) return false;
+    const label = trimmed.split(":")[0];
+    if (/\b(?:every|each|all|an|a|the)\b/i.test(label)) return false;
+    return true;
+  }
+
+  function isStandingKeepRule(line) {
+    if (defersToInstruction(line)) return false;
+    const trimmed = bare(line);
+    if (!/\b(?:keep|retain)\b/i.test(trimmed)) return false;
+    if (!/\b(?:songs?|albums?|tracks?|records?|items?|entries|requests?|users?|people|transactions?|playlists?|notes?|messages?|files?|expenses?|shares?)\b/i.test(trimmed)) return false;
+    if (/\b(?:whose|that are|that have|which are|which have|if they|when they|either|both)\b/i.test(trimmed)) return true;
+    if (/\b(?:liked|downloaded)\b/i.test(trimmed) && /\b(?:or|and)\b/i.test(trimmed)) return true;
+    return false;
+  }
+
+  function isStandingSourceChoice(line) {
+    if (defersToInstruction(line)) return false;
+    const trimmed = bare(line);
+    if (!/^(?:Search|Read|Use|Load|Query|Inspect)\b/.test(trimmed)) return false;
+    if (/\b(?:for the relevant|to distinguish|to obtain the|to decide who|to find who|as the source of)\b/i.test(trimmed)) return true;
+    if (/^(?:Search|Read|Use|Load|Query)\s+[A-Z][A-Za-z0-9]+\b/.test(trimmed) && /\b(?:users?|transactions?|notes?|songs?|albums?|playlists?|friends?|roommates?)\b/i.test(trimmed)) return true;
+    return false;
+  }
+
+  function isStandingSourceList(line) {
+    if (defersToInstruction(line)) return false;
+    const trimmed = bare(line);
+    if (!/^(?:Search|Read|Use|Load|Query|Inspect)\b/.test(trimmed)) return false;
+    const parts = trimmed.split(/,|\band\b/i).map((part) => part.trim()).filter(Boolean);
+    return parts.length >= 4 && /\b(?:library|songs?|albums?|transactions?|notes?|playlists?|requests?|messages?)\b/i.test(trimmed);
+  }
+
+  function isStandingScenarioOperation(line) {
+    if (defersToInstruction(line)) return false;
+    const trimmed = bare(line);
+    if (/\bviolates the keep rule\b/i.test(trimmed)) return true;
+    if (/^(?:For\s+)?[A-Z][A-Za-z0-9]+(?:\s+[A-Za-z0-9]+)?(?:\s+[A-Za-z0-9]+)?(?:\s+[A-Za-z0-9]+)?\s+uses?\s+the documented\b/.test(trimmed)) return true;
+    if (/^For\s+[A-Z][A-Za-z0-9]+,\s+(?:re-read|reread|verify|keep|retain|search|read)\b/i.test(trimmed)) return true;
+    return false;
+  }
+
+  const text = String(value ?? "").replaceAll("\r\n", "\n").replace(/\n+$/u, "");
+  if (!text) return text;
+  const deferral = "Which records to keep, which source to read, and whether a condition is conjunctive or disjunctive come from the current task instruction. Do not copy a variant's predicate or source choice into this playbook.";
+  const lines = text.split("\n");
+  const kept = [];
+  let skippingChildren = false;
+  let skipIndent = 0;
+  let removed = false;
+  let deferred = false;
+  function remember(line) {
+    removed = true;
+    if (!deferred) {
+      const indent = line.match(/^\s*/)[0];
+      const bullet = /^\s*[-*]/.test(line) ? indent + "- " : "";
+      kept.push(bullet + deferral);
+      deferred = true;
+    }
+  }
+  for (const line of lines) {
+    const indent = line.match(/^\s*/)[0].length;
+    if (skippingChildren) {
+      if (line.trim() === "") continue;
+      if (indent > skipIndent) {
+        removed = true;
+        continue;
+      }
+      skippingChildren = false;
+    }
+    if (isScenarioProcedureHeading(line)) {
+      remember(line);
+      skippingChildren = true;
+      skipIndent = indent;
+      continue;
+    }
+    if (isStandingKeepRule(line) || isStandingSourceChoice(line) || isStandingSourceList(line) || isStandingScenarioOperation(line)) {
+      remember(line);
+      continue;
+    }
+    kept.push(line);
+  }
+  if (!removed) return text;
+  return kept.join("\n").replace(/\n\n\n+/g, "\n\n").replace(/\n+$/u, "");
+}
+
 export default defineHook({
   name: "experience-extractor",
   description: "Promotes AppWorld evidence through case, run, and replay-approved project experience levels.",
@@ -180,7 +289,7 @@ export default defineHook({
     const projectExperience = promptVariable(variables, "appworld_project_experience");
     const evidence = caseEvidence(training, evidenceCharsPerCase);
     const buffered = trimToTokens(caseBuffer ? `${caseBuffer}\n\n${evidence}` : evidence, caseBufferTokens);
-    const correction = correctionText(training);
+    const correction = stripStandingInstructionDecisions(correctionText(training));
     const forceCorrection = training.evaluation.passed === false && Boolean(correction);
     const shouldPromoteExistingRun = !forceCorrection && estimateTokens(runExperience) >= runPromoteTokens;
 
@@ -188,17 +297,19 @@ export default defineHook({
       const projectResponse = await llm.responses.create({
         input: [
           "Promote replay-verified AppWorld run guidance into the durable project playbook.",
+          instructionDecisionBoundary,
           "Merge useful guidance, remove duplication, resolve contradictions in favor of evaluator-supported evidence, and retain failure recovery rules.",
           "Preserve domain-general multi-step state methodology: dependency ordering, baseline reads, stable entity resolution, idempotent mutation, intermediate checkpoints, exact-set reconciliation, partial-success recovery, and final invariant audits.",
           "Never retain case IDs, exact task facts, record identifiers, account values, credentials, tokens, or evaluator internals.",
           "Return a concise 1,000-1,600 token operational Markdown playbook. Do not claim undocumented APIs or signatures.",
-          `Current project playbook:\n${trimToTokens(projectExperience, 16_000) || "(empty)"}`,
-          `Replay-verified run guidance:\n${trimToTokens(runExperience, 8_000)}`,
+          `Current project playbook:\n${trimToTokens(stripStandingInstructionDecisions(projectExperience), 16_000) || "(empty)"}`,
+          `Replay-verified run guidance:\n${trimToTokens(stripStandingInstructionDecisions(runExperience), 8_000)}`,
         ].join("\n\n"),
         max_output_tokens: Math.min(2_500, projectExperienceTokens),
       });
-      const nextProjectExperience = trimToTokens(normalize(projectResponse.output_text), projectExperienceTokens);
-      if (!nextProjectExperience) throw new Error("experience extractor returned no project guidance");
+      const draftedProjectExperience = trimToTokens(normalize(projectResponse.output_text), projectExperienceTokens);
+      if (!draftedProjectExperience) throw new Error("experience extractor returned no project guidance");
+      const nextProjectExperience = stripStandingInstructionDecisions(draftedProjectExperience);
       return {
         experiences: [{
           summary: "Promote replay-verified AppWorld guidance into the project playbook",
@@ -223,6 +334,7 @@ export default defineHook({
           caseBufferTokens: estimateTokens(buffered),
           runExperienceTokens: estimateTokens(runExperience),
           projectExperienceTokens: estimateTokens(nextProjectExperience),
+          removedStandingInstructionDecisions: nextProjectExperience !== draftedProjectExperience,
           forcedByFailure: false,
         },
       };
@@ -245,22 +357,24 @@ export default defineHook({
     const runResponse = await llm.responses.create({
       input: [
         "Build a consolidated run-level AppWorld playbook from replay-audited training evidence.",
+        instructionDecisionBoundary,
         "Use evaluator outcomes and tool traces, including successful procedures and failed attempts.",
         "Preserve useful current run guidance, remove duplication, and correct contradicted guidance.",
         "For multi-step state tasks, reconstruct a dependency graph from evaluator requirements and the observed trace: read authoritative baselines before writes, resolve stable entities, order mutations by prerequisites, verify after each dependency boundary, and audit every final-state invariant.",
-        "Preserve a general exact-set reconciliation rule: exhaustively paginate source evidence, resolve stable IDs, compute desired/current set differences, use idempotent mutations, and compare the full final set after mutation.",
+        "Preserve a general exact-set reconciliation rule: exhaustively paginate source evidence, resolve stable IDs, compute desired/current set differences, use idempotent mutations, and compare the full final set after mutation. The desired set comes from the current instruction, not from a predicate stored in experience.",
         "Preserve recovery rules for partial success: re-read current state, keep satisfied invariants, repair only the remaining delta, prevent duplicates, and never assume an API success response proves task completion.",
         "Never retain case IDs, exact task facts, record identifiers, account values, credentials, tokens, or evaluator internals.",
         "Document exact API-discovery habits only when supported by the trace; do not invent API names or signatures.",
         "Target 900-1,500 tokens. Return Markdown with headings: API discovery, State plan and dependencies, Authentication, Read and resolve, Mutate and checkpoint, Failure recovery, Final invariant audit.",
-        `Current run experience:\n${trimToTokens(runExperience, 8_000) || "(empty)"}`,
+        `Current run experience:\n${trimToTokens(stripStandingInstructionDecisions(runExperience), 8_000) || "(empty)"}`,
         `Correction analysis:\n${correction || "(none)"}`,
         `Buffered evidence:\n${trimToTokens(buffered, 16_000)}`,
       ].join("\n\n"),
       max_output_tokens: Math.min(2_200, runExperienceTokens),
     });
-    const nextRunExperience = trimToTokens(normalize(runResponse.output_text), runExperienceTokens);
-    if (!nextRunExperience) throw new Error("experience extractor returned no run guidance");
+    const draftedRunExperience = trimToTokens(normalize(runResponse.output_text), runExperienceTokens);
+    if (!draftedRunExperience) throw new Error("experience extractor returned no run guidance");
+    const nextRunExperience = stripStandingInstructionDecisions(draftedRunExperience);
 
     const patches = [
       {
@@ -284,6 +398,7 @@ export default defineHook({
         caseBufferTokens: estimateTokens(buffered),
         runExperienceTokens: estimateTokens(nextRunExperience),
         projectExperienceTokens: estimateTokens(projectExperience),
+        removedStandingInstructionDecisions: nextRunExperience !== draftedRunExperience,
         forcedByFailure: forceCorrection,
       },
     };

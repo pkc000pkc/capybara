@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
+import vm from 'node:vm'
 import {
   appworldInstructionScopeBlock,
   appworldInstructionScopeFailure,
   selectAppworldTaskInstruction,
 } from '#core/appworld-instruction-scope'
+import { compileHookSource } from '#core/hooks/hook-registry'
 import { instructionScopeBlock } from '#core/instruction-scope'
 
 const playInstruction = 'Start playing the existing collection that best matches.'
@@ -372,4 +374,114 @@ test('the prewrite boundary gates direct and workflow calls before dispatch', ()
   assert.match(source, /userInstruction: this\.childExecution \? \(this\.childExecution\.userInstruction \?\? ''\) : this\.taskControl\.goal/)
   assert.match(source, /instructionScopeFailure\(instructionScope\)/)
   assert.equal(source.slice(executeStart, dispatch).includes("request.name === 'appworld_execute'\n      ?"), false)
+})
+
+function readRepo(relativePath: string): string {
+  return fs.readFileSync(new URL(`../../../${relativePath}`, import.meta.url), 'utf8')
+}
+
+function loadStandingDecisionFilter(): (value: string) => string {
+  const source = readRepo('examples/appworld/plugins/appworld-guidance/training-hooks/experience-extractor.ts')
+  const start = source.indexOf('function stripStandingInstructionDecisions(')
+  assert.ok(start > 0)
+  let depth = 0
+  let started = false
+  let end = -1
+  for (let index = source.indexOf('{', start); index < source.length; index += 1) {
+    const character = source[index]
+    if (character === '{') {
+      depth += 1
+      started = true
+    } else if (character === '}') {
+      depth -= 1
+      if (started && depth === 0) {
+        end = index + 1
+        break
+      }
+    }
+  }
+  assert.ok(end > start)
+  const context: { strip?: (value: string) => string } = {}
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.strip = stripStandingInstructionDecisions`, context)
+  assert.equal(typeof context.strip, 'function')
+  return context.strip!
+}
+
+test('AppWorld guidance compares the current instruction with the code before mutation', () => {
+  const comparison = /list every requirement in the current task instruction that can change the result/i
+  const skill = readRepo('examples/appworld/skills/solve-appworld-tasks/SKILL.md')
+  const workflow = readRepo('examples/appworld/skills/solve-appworld-tasks/references/api-workflow.md')
+  const main = readRepo('examples/appworld/main.j2')
+  const harness = readRepo('examples/appworld/plugins/appworld-guidance/harnesses/appworld/runtime.j2')
+  const toolHarness = readRepo('examples/appworld/harnesses/tool/appworld/runtime.j2')
+  const runtime = readRepo('apps/backend/templates/system-prompts/v2/runtime.md')
+  const constitution = readRepo('apps/backend/templates/system-prompts/v2/constitution.md')
+  const child = readRepo('apps/backend/templates/system-prompts/v2/child-agent.md')
+  const extractor = readRepo('examples/appworld/plugins/appworld-guidance/training-hooks/experience-extractor.ts')
+  const correction = readRepo('examples/appworld/plugins/appworld-guidance/training-hooks/training-correction.ts')
+  const variables = JSON.parse(readRepo('examples/appworld/plugins/appworld-guidance/variables.json')) as {
+    variables: Array<{ key: string; value: string }>
+  }
+  const value = (key: string) => {
+    const found = variables.variables.find(item => item.key === key)
+    assert.ok(found)
+    return found.value
+  }
+  const run = value('appworld_run_experience')
+  const project = value('appworld_project_experience')
+  const policy = value('execution_policy')
+
+  for (const text of [skill, workflow, main, harness, toolHarness, runtime, constitution, child, policy]) {
+    assert.match(text, comparison)
+  }
+  assert.match(skill, /search only the user's own playlists/)
+  assert.match(skill, /Distinguish looking up from acting/)
+  assert.match(skill, /Quote: the instruction sentence/)
+  assert.match(skill, /not from code comments/)
+  assert.match(project, /`and` is intersection, `or` is union/)
+  assert.match(project, /from the current instruction/)
+  assert.match(main, /read `and` as intersection, `or` as union/)
+  assert.match(extractor, /instructionDecisionBoundary/)
+  assert.match(extractor, /stripStandingInstructionDecisions\(/)
+  assert.match(correction, /which records to keep, which source to use/)
+  assert.doesNotThrow(() => compileHookSource(extractor, 'experience-extractor.ts'))
+  assert.doesNotThrow(() => compileHookSource(correction, 'training-correction.ts'))
+
+  const removed = [
+    'liked-song set or downloaded-song set',
+    'liked-album set or whose complete song set',
+    'Search Simple Note for the relevant dinner context',
+    'to distinguish people who have already paid',
+    'Spotify uses the documented song-removal',
+    'Venmo uses the documented payment-request',
+    'violates the keep rule',
+  ]
+  const taskIds = ['229360a_2', '6ea6792_2', 'ccb4494_3', 'b0a8eae_2']
+  const shownToTheAgent = [skill, workflow, main, harness, toolHarness, runtime, constitution, child, policy, run, project].join('\n')
+  for (const phrase of removed) assert.equal(shownToTheAgent.includes(phrase), false, phrase)
+  const guidance = [shownToTheAgent, extractor, correction].join('\n')
+  for (const taskId of taskIds) assert.equal(guidance.includes(taskId), false, taskId)
+
+  const strip = loadStandingDecisionFilter()
+  assert.equal(strip(run), run)
+  assert.equal(strip(project), project)
+  assert.match(strip('Keep library songs whose song IDs occur in either the liked-song set or downloaded-song set.'), /current task instruction/)
+  assert.match(strip('Keep messages that are unread or starred.'), /current task instruction/)
+  assert.match(strip('Search the address book for the relevant guests, then load the matching note to obtain the shares.'), /current task instruction/)
+  assert.equal(
+    strip('Keep credentials and tokens in runtime variables only. Never print, log, return, or include them in the completion message.'),
+    'Keep credentials and tokens in runtime variables only. Never print, log, return, or include them in the completion message.',
+  )
+  assert.match(strip('Handle pagination explicitly. Reuse page_index only where the API documentation supports it.'), /pagination/)
+  const nested = [
+    '- For Album cleanup:',
+    '  - Keep library songs whose song IDs occur in either the liked-song set or downloaded-song set.',
+    '  - Read the song library, album library, liked songs, and playlist library.',
+    '- Confirm parameter names from the returned documentation.',
+  ].join('\n')
+  const cleaned = strip(nested)
+  assert.match(cleaned, /current task instruction/)
+  assert.doesNotMatch(cleaned, /liked-song set/)
+  assert.match(cleaned, /Confirm parameter names/)
+  assert.equal(strip(cleaned), cleaned)
 })
