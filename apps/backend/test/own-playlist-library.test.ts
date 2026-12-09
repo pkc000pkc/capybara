@@ -12,6 +12,7 @@ import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 const hint = /search only the user's own playlists/
 const quantityHint = /submit only the value the instruction asks for/
+const comparisonHint = /list every requirement in the current task instruction that can change the result/
 
 const runtimeData = {
   request_binding: {},
@@ -94,13 +95,24 @@ test('the own-playlist hint stays out of prompts unless the runtime flag is on',
   assert.match(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), hint)
   assert.doesNotMatch(V2_CONSTITUTION_PROMPT, hint)
   assert.match(constitutionPrompt(true), hint)
-  assert.doesNotMatch(await firstPrompt(), hint)
-  assert.match(await firstPrompt({ ownPlaylistLibrary: true }), hint)
+  const withoutAppWorld = await firstPrompt()
+  const withAppWorld = await firstPrompt({ ownPlaylistLibrary: true })
+  assert.doesNotMatch(withoutAppWorld, hint)
+  assert.match(withAppWorld, hint)
+  assert.doesNotMatch(withoutAppWorld, comparisonHint)
+  assert.match(withAppWorld, comparisonHint)
+  assert.doesNotMatch(withAppWorld, /capybara:instruction-comparison/)
 })
 
 test('the quantity-answer hint uses the same AppWorld switch as the playlist hint', async () => {
   assert.doesNotMatch(renderV2Prompt('runtime', runtimeData), quantityHint)
+  assert.doesNotMatch(renderV2Prompt('runtime', runtimeData), comparisonHint)
   assert.match(renderV2Prompt('runtime', runtimeData, { showOwnPlaylistLibrary: true }), quantityHint)
+  assert.match(renderV2Prompt('runtime', runtimeData, { showOwnPlaylistLibrary: true }), comparisonHint)
+  assert.doesNotMatch(renderV2Prompt('child-agent', childData), comparisonHint)
+  assert.match(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), comparisonHint)
+  assert.doesNotMatch(V2_CONSTITUTION_PROMPT, comparisonHint)
+  assert.match(constitutionPrompt(true), comparisonHint)
   assert.doesNotMatch(renderV2Prompt('child-agent', childData), quantityHint)
   assert.match(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), quantityHint)
   assert.doesNotMatch(V2_CONSTITUTION_PROMPT, quantityHint)

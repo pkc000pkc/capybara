@@ -24,7 +24,9 @@ Use the Supervisor's documented account-password API to obtain the task user's c
 
 ## Act And Verify
 
-Call APIs through `apis.<app_name>.<api_name>(**parameters)`. After a mutation, call a read API that proves the requested state and check identifiers, quantities, recipients, dates, and status values.
+Before a call that changes state, compare the current task instruction with the code that will run. List every requirement in the current task instruction that can change the result, from the instruction text itself. For each one, check the code's condition, data source, range, and the objects it will change. Revise a mismatch and compare again. Only then call APIs through `apis.<app_name>.<api_name>(**parameters)`.
+
+After a mutation, call a read API and check the result against those same instruction requirements, not against the code's own condition. A runtime error may be repaired only so the code can run. Do not change the task's meaning while repairing it. Check identifiers, quantities, recipients, dates, and status values against the instruction.
 
 For collection or playlist updates, treat messages and notes as a paginated source of truth. Read
 all pages, extract every requested item, resolve names to stable IDs, and calculate the exact

@@ -76,6 +76,7 @@ export default defineHook({
         "The recovery procedure must start from the current partially-mutated state: re-read authoritative state, preserve already-correct changes, repair only the remaining delta, verify after each dependency boundary, then audit all final invariants.",
         "Separate action success from task success. A successful API response is only an intermediate checkpoint; the final observed state must satisfy every requirement.",
         "Keep the correction procedural and domain-general; never preserve case IDs, song titles, playlist IDs, credentials, or other task-specific values.",
+        "Do not turn the failed case into a reusable rule about which records to keep, which source to use, or whether the condition is conjunctive or disjunctive. The corrected procedure takes the condition, source, range, and unchanged objects from the current instruction and compares them with the code before mutating.",
         "Return concise Markdown with exactly these headings: Failure class, Corrected procedure, Verification rule, Evidence.",
         `Question:\n${trim(training.case.question)}`,
         `Agent final response:\n${trim(training.case.actualAnswer, 4_000) || "(empty)"}`,

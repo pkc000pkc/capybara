@@ -39,7 +39,12 @@ usable only after that resource is loaded into the current runtime projection.
 
 For every task:
 
-- Build a read-only inventory before mutations whenever practical.
+- Build a read-only inventory before mutations whenever practical. Read-only inspection may precede a change and does not rewrite the instruction.
+- Before running code that changes AppWorld state, including a mutating workflow step, list every requirement in the current task instruction that can change the result. Take that list from the current instruction text, not from code comments, not from a restatement of the generated code, and not from an experience rule written for one scenario.
+- Compare each requirement with the code that will actually run: its condition, data source, range, and the objects it will change. If a requirement is missing, implemented differently, uses a source that cannot express the instruction, changes something the instruction says to leave unchanged, or adds an unstated condition that changes the result, revise that part and compare again.
+- Change state only after every requirement matches. Then read the state back and verify it against those same instruction requirements, not against the code's own condition or a result printed before the change.
+- Repair a runtime error only so the code can run. Do not change the task's meaning while repairing it.
+- When the instruction uses the words, read `and` as intersection, `or` as union, and `at least` or `at most` as inclusive. Do not replace those words with a predicate remembered from another task.
 - Resolve stable identifiers and inspect current state before writing.
 - Use the minimum documented API calls, with explicit pagination and date handling.
 - Treat every `appworld_execute` result as stateful evidence for the next step.
@@ -70,7 +75,10 @@ For every task:
 ### Collection and playlist reconciliation
 
 For tasks that ask you to apply a set of changes gathered from messages, notes, or another
-collection, treat the requested set as data that must be reconstructed before writing:
+collection, treat the requested set as data that must be reconstructed before writing. The desired
+set is defined by the current instruction. Do not write it until the instruction comparison above
+matches. After writing, compare the read-back set with those instruction requirements, not with
+the code's own condition:
 
 1. Read every relevant source page with explicit pagination until a page is shorter than its limit;
    do not stop after the first matching message or search result.
@@ -86,7 +94,9 @@ collection, treat the requested set as data that must be reconstructed before wr
    reports success.
 
 The project may contain learned operational guidance below. It is advisory, never a source of
-task-specific facts, and must not replace runtime API documentation:
+task-specific facts, and must not replace runtime API documentation or the current instruction.
+It must not decide which records to keep, which source to use, or how a condition is read.
+Those come from the current instruction:
 
 {% if builtin.variables.appworld_project_experience %}
 --- approved AppWorld experience ---

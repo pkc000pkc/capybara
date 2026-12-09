@@ -32,11 +32,12 @@ export function renderReferencedOrganizerPrompt(schema: object, version: 2 | 3 |
 
 const ownPlaylistLibraryBlock = /^<!-- capybara:own-playlist-library -->\r?\n([\s\S]*?)^<!-- \/capybara:own-playlist-library -->\r?\n(?:\r?\n)?/gm
 const quantityAnswerBlock = /^<!-- capybara:quantity-answer -->\r?\n([\s\S]*?)^<!-- \/capybara:quantity-answer -->\r?\n(?:\r?\n)?/gm
+const instructionComparisonBlock = /^<!-- capybara:instruction-comparison -->\r?\n([\s\S]*?)^<!-- \/capybara:instruction-comparison -->\r?\n(?:\r?\n)?/gm
 
 /** Keep AppWorld-only hints out of a prompt unless that run asked for them. */
 export function withOwnPlaylistLibrary(content: string, show: boolean): string {
   const keep = (_match: string, text: string) => show ? `${text}\n` : ''
-  return content.replace(ownPlaylistLibraryBlock, keep).replace(quantityAnswerBlock, keep)
+  return content.replace(ownPlaylistLibraryBlock, keep).replace(quantityAnswerBlock, keep).replace(instructionComparisonBlock, keep)
 }
 
 /** One pass substitution: inserted data is never parsed as a template. */
@@ -146,7 +147,7 @@ export interface RuntimePromptState {
   showContextEditReceipts?: boolean
   showPlannedDiffs?: boolean
   humanInTheLoop?: boolean
-  /** AppWorld-only hint. Omitted or false leaves the playlist sentence out of the prompt. */
+  /** AppWorld-only hints. Omitted or false leaves the playlist sentence and the instruction comparison out of the prompt. */
   ownPlaylistLibrary?: boolean
   allowedDecisions?: readonly RuntimeControlDecision[]
   hasCompletedActions?: boolean
