@@ -3,8 +3,12 @@ import test from 'node:test'
 import {
   assertWorkflowValue,
   compileGeneratedWorkflow,
+  evaluateWorkflowExpression,
+  extractSingleJsonataExpression,
   parseGeneratedWorkflow,
+  replaceWorkflowExpression,
   transformWorkflowItems,
+  WorkflowExpressionError,
   type WorkflowExecutionData,
 } from '#core/workflows/generated-workflow'
 import {
@@ -158,4 +162,56 @@ test('generated workflow accepts schema glue nodes and counts them as determinis
     { id: 'align', type: 'align', input: [{ filePath: 'a.txt' }], auto: true, targetSchema: { type: 'object', properties: { file_path: { type: 'string' } } } },
   ] }, tools)
   assert.equal(automatic.steps[0]?.type, 'align')
+})
+
+test('jsonata runtime errors stay readable and name the offending token', async () => {
+  await assert.rejects(
+    () => evaluateWorkflowExpression('input["result"]["output"].startswith("TOTAL_FILES: 31")', { result: { output: 'TOTAL_FILES: 31' } }),
+    (error: unknown) => {
+      assert.ok(error instanceof WorkflowExpressionError)
+      assert.equal(String(error).includes('[object Object]'), false)
+      assert.equal(error.message.includes('[object Object]'), false)
+      assert.match(error.detail, /code: T1006/)
+      assert.match(error.detail, /message: Attempted to invoke a non-function/)
+      assert.match(error.detail, /token: startswith/)
+      assert.equal(error.detail.includes('jsonata.js'), false)
+      return true
+    },
+  )
+})
+
+test('a single rewritten expression is accepted and prose is not', () => {
+  assert.equal(extractSingleJsonataExpression('true'), 'true')
+  assert.equal(extractSingleJsonataExpression('```jsonata\n$substring(output, 0, 16) = "TOTAL_FILES: 31"\n```'), '$substring(output, 0, 16) = "TOTAL_FILES: 31"')
+  assert.equal(extractSingleJsonataExpression('Please rewrite it yourself.'), undefined)
+  assert.equal(extractSingleJsonataExpression('Sure, here is a rewritten expression:\ntrue'), undefined)
+  assert.equal(extractSingleJsonataExpression(''), undefined)
+})
+
+test('assertion repair replaces only the failing expression', () => {
+  const assertion = {
+    id: 'assert_inventory',
+    type: 'assert' as const,
+    input: { $ref: 'steps.list_documents.output' },
+    expression: 'input["result"]["output"].startswith("TOTAL_FILES: 31")',
+  }
+  const input = assertion.input
+  assert.equal(replaceWorkflowExpression(assertion, { expression: assertion.expression, origin: 'assertion' }, 'true'), true)
+  assert.equal(assertion.id, 'assert_inventory')
+  assert.equal(assertion.expression, 'true')
+  assert.equal(assertion.input, input)
+
+  const inputExpression = {
+    id: 'assert_inventory',
+    type: 'assert' as const,
+    input: { $expr: 'output.startswith("TOTAL_FILES: 31")' },
+    expression: 'true',
+  }
+  assert.equal(replaceWorkflowExpression(inputExpression, {
+    expression: 'output.startswith("TOTAL_FILES: 31")',
+    origin: 'assertion-input',
+  }, '$count(steps) >= 0'), true)
+  assert.equal(inputExpression.id, 'assert_inventory')
+  assert.equal(inputExpression.expression, 'true')
+  assert.deepEqual(inputExpression.input, { $expr: '$count(steps) >= 0' })
 })

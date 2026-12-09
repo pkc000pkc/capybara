@@ -150,8 +150,12 @@ test('adding songs to a new named playlist authorizes creating that playlist', (
     'Write a new note about the chosen songs.',
     code('apis.notes.create_note(title="named")'),
   ), undefined)
-  assert.deepEqual(appworldInstructionScopeBlock(
+  assert.equal(appworldInstructionScopeBlock(
     'Write a new note about the chosen songs.',
+    code('apis.library.create_playlist(title="named")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Add the chosen songs to a new note.',
     code('apis.library.create_playlist(title="named")'),
   )?.blockedOperations, ['create_playlist'])
 })
@@ -357,6 +361,75 @@ test('workflow-resolved appworld_execute code uses the same instruction scope', 
     appworldInstructionScopeBlock(playInstruction, resolvedStepArguments)?.blockedOperations,
     ['create_playlist', 'add_song_to_playlist'],
   )
+})
+
+test('export, backup, and terminate authorize file creation and account deletion by category', () => {
+  const instruction = 'Export the Spotify library into a backup CSV and then Terminate the account.'
+  assert.equal(appworldInstructionScopeBlock(instruction, code([
+    'apis.file_system.create_directory(path="/backup")',
+    'apis.file_system.create_file(path="/backup/library.csv", content="rows")',
+    'apis.file_system.update_file(path="/backup/library.csv", content="rows")',
+    'apis.spotify.delete_account()',
+  ].join('\n'))), undefined)
+  assert.equal(appworldInstructionScopeBlock(
+    'The output directory should be created before anything is written.',
+    code('apis.file_system.create_directory(path="/tmp/out")'),
+  ), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: 'Write the notes into a file.',
+    toolName: 'create_file',
+    args: { path: 'notes.txt' },
+    sideEffects: 'workspace-write',
+  }), undefined)
+  assert.equal(instructionScopeBlock({
+    instruction: 'Overwrite the existing notes.',
+    toolName: 'update_file',
+    args: { path: 'notes.txt' },
+    sideEffects: 'workspace-write',
+  }), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    playInstruction,
+    code('apis.library.create_playlist(title="new")'),
+  )?.blockedOperations, ['create_playlist'])
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'These are new recommendations.',
+    code('apis.file_system.create_file(path="/tmp/a.csv", content="rows")'),
+  )?.blockedOperations, ['create_file'])
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Make payment requests for the chosen bills.',
+    code('apis.file_system.create_file(path="/tmp/a.csv", content="rows")'),
+  )?.blockedOperations, ['create_file'])
+})
+
+test('negated export and terminate wording does not authorize those operations', () => {
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Do not export the library. Do not terminate the account.',
+    code('apis.file_system.create_file(path="/backup/library.csv", content="rows")\napis.spotify.delete_account()'),
+  )?.blockedOperations, ['create_file', 'delete_account'])
+  assert.deepEqual(appworldInstructionScopeBlock(
+    '不要导出。不要注销。',
+    code('apis.file_system.create_directory(path="/backup")\napis.file_system.update_file(path="/backup/library.csv", content="rows")\napis.spotify.delete_account()'),
+  )?.blockedOperations, ['create_directory', 'update_file', 'delete_account'])
+  assert.equal(appworldInstructionScopeBlock(
+    'Export the library, but do not terminate the account.',
+    code('apis.file_system.create_file(path="/backup/library.csv", content="rows")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Export the library, but do not terminate the account.',
+    code('apis.spotify.delete_account()'),
+  )?.blockedOperations, ['delete_account'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: 'Do not write a file.',
+    toolName: 'create_file',
+    args: { path: 'notes.txt' },
+    sideEffects: 'workspace-write',
+  })?.blockedOperations, ['create_file'])
+  assert.deepEqual(instructionScopeBlock({
+    instruction: '不要写入文件。',
+    toolName: 'create_file',
+    args: { path: 'notes.txt' },
+    sideEffects: 'workspace-write',
+  })?.blockedOperations, ['create_file'])
 })
 
 test('the prewrite boundary gates direct and workflow calls before dispatch', () => {
