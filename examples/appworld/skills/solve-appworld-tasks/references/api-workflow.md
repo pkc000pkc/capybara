@@ -24,7 +24,7 @@ Use the Supervisor's documented account-password API to obtain the task user's c
 
 ## Act And Verify
 
-Before a call that changes state, compare the current task instruction with the code that will run. List every requirement in the current task instruction that can change the result, from the instruction text itself. For each one, check the code's condition, data source, range, and the objects it will change. Revise a mismatch and compare again. When the instruction names a relationship, include a relationship_comparison record first: copy instruction_sentence from the current instruction, and name the code filter, the data source, and the field in that source that expresses the relationship. Do not write that sentence by restating the code. Only then call APIs through `apis.<app_name>.<api_name>(**parameters)`.
+Before a call that changes state, compare the current task instruction with the code that will run. List every requirement in the current task instruction that can change the result, from the instruction text itself. For each one, check the code's condition, data source, range, and the objects it will change. Revise a mismatch and compare again. Only then call APIs through `apis.<app_name>.<api_name>(**parameters)`.
 
 After a mutation, call a read API and check the result against those same instruction requirements, not against the code's own condition. A runtime error may be repaired only so the code can run. Do not change the task's meaning while repairing it. Check identifiers, quantities, recipients, dates, and status values against the instruction.
 

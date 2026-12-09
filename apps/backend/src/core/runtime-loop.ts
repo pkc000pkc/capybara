@@ -240,7 +240,6 @@ import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-poli
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult, appworldExecutableCode, appworldUnknownLiteralWriteTargets, semanticPrewriteGateMessage, semanticPrewriteRepeatKey } from '#core/runtime-semantic-ledger'
-import { relationshipSourceBlock, relationshipSourceFailure } from '#core/relationship-source-gate'
 import { withNormalizedAppworldAnswer } from '#core/answer-normalization'
 import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
@@ -7010,22 +7009,8 @@ export class RuntimeLoop extends Loop {
     const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
       && request.name === 'appworld_execute'
       && semanticSideEffect.intent.mutationOperations.length > 0
-    const relationshipSource = instructionScope || request.name !== 'appworld_execute'
-      ? undefined
-      : relationshipSourceBlock(this.appworldTaskInstruction(), request.arguments)
     if (instructionScope) {
       const failure = instructionScopeFailure(instructionScope)
-      result = {
-        id: request.id,
-        name: request.name,
-        ok: false,
-        error: failure,
-        startedAt,
-        completedAt: now(),
-        durationMs: 0,
-      }
-    } else if (relationshipSource) {
-      const failure = relationshipSourceFailure(relationshipSource)
       result = {
         id: request.id,
         name: request.name,
