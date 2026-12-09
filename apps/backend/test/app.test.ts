@@ -4177,7 +4177,11 @@ function assertRepairBudget(projectDir: string): number {
   }
 }
 
-function workflowAssertModel(steps: unknown[], repair: (request: LlmChatRequest, attempt: number) => string) {
+function workflowAssertModel(
+  steps: unknown[],
+  repair: (request: LlmChatRequest, attempt: number) => string,
+  repairMeta: (attempt: number) => { finishReason?: string; outputTokens?: number } = () => ({}),
+) {
   const requests: LlmChatRequest[] = []
   let mainCalls = 0
   const llm = fakeLlm(async (request) => {
@@ -4186,17 +4190,20 @@ function workflowAssertModel(steps: unknown[], repair: (request: LlmChatRequest,
       model: request.model,
       tools: request.tools,
       responseFormat: request.responseFormat,
+      maxTokens: request.maxTokens,
     }
     requests.push(recorded)
     if (isAssertRepairRequest(recorded)) {
       const attempt = requests.filter(isAssertRepairRequest).length
       assert.ok(attempt <= 3, `assertion repair exceeded 3 calls (${attempt})`)
+      const meta = repairMeta(attempt)
+      const outputTokens = meta.outputTokens ?? 4
       return {
         provider: 'custom' as const,
         model: 'test-model',
         text: repair(recorded, attempt),
-        finishReason: 'stop',
-        usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
+        finishReason: meta.finishReason ?? 'stop',
+        usage: { inputTokens: 7, outputTokens, totalTokens: 7 + outputTokens },
         raw: {},
       }
     }
@@ -4262,6 +4269,7 @@ function expectIsolatedRepair(request: LlmChatRequest, expression: string, detai
   assert.equal(request.messages[0]?.content.includes('[object Object]'), false)
   assert.equal(request.messages[0]?.content.includes('jsonata.js'), false)
   assert.match(request.messages[0]?.content ?? '', /token: startswith|not a single JSONata expression/)
+  assert.ok((request.maxTokens ?? 0) > 256)
 }
 
 function listFileStarts(client: RuntimeClient, start: number): number {
@@ -4334,7 +4342,7 @@ test('an assertion input expression runtime error is repaired without rerunning 
   }, { llm })
 })
 
-test('three failed assertion expression regenerations end the task', async () => {
+test('three failed assertion expression regenerations return the expression error to the main loop', async () => {
   const { llm, requests } = workflowAssertModel(inventorySteps(BROKEN_ASSERT_EXPRESSION), (_request, attempt) =>
     attempt === 1 ? 'Please rewrite it yourself.' : BROKEN_ASSERT_EXPRESSION)
   await withRuntime(async (client, projectDir) => {
@@ -4344,18 +4352,20 @@ test('three failed assertion expression regenerations end the task', async () =>
       content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
       autoStart: true,
     })
-    const failed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'failed', start)
-    assert.equal(failed.payload.failure?.code, 'WORKFLOW_ASSERT_FAILED')
-    assert.match(failed.payload.failure?.message ?? '', /T1006/)
-    assert.match(failed.payload.failure?.message ?? '', /Attempted to invoke a non-function/)
-    assert.match(failed.payload.failure?.message ?? '', /startswith/)
-    assert.equal((failed.payload.failure?.message ?? '').includes('[object Object]'), false)
+    const completed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'completed', start)
+    assert.equal(completed.payload.failure, undefined)
     const repairs = requests.filter(isAssertRepairRequest)
     assert.equal(repairs.length, 3)
     expectIsolatedRepair(repairs[0]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
     expectIsolatedRepair(repairs[1]!, BROKEN_ASSERT_EXPRESSION, 'message: model response was not a single JSONata expression')
     expectIsolatedRepair(repairs[2]!, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
     assert.equal(repairs.every((request) => request.messages.every((message) => !message.content.includes(ASSERT_REPAIR_USER_TEXT))), true)
+    const mainTurns = requests.filter((request) => !isAssertRepairRequest(request))
+    const returned = mainTurns.at(-1)?.messages.map((message) => message.content).join('\n') ?? ''
+    assert.match(returned, /T1006/)
+    assert.match(returned, /Attempted to invoke a non-function/)
+    assert.match(returned, /startswith/)
+    assert.equal(returned.includes('[object Object]'), false)
     assert.equal(listFileStarts(client, start), 1)
     assert.equal(assertRepairBudget(projectDir), 33)
     const snapshotIndex = client.events.length
@@ -4363,6 +4373,57 @@ test('three failed assertion expression regenerations end the task', async () =>
     const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)
     assert.equal(snapshot.payload.conversation.messages.some((message) =>
       message.content.some((part) => part.text.includes(ASSERT_EXPRESSION_REPAIR_INSTRUCTION))), false)
+  }, { llm })
+})
+
+test('empty or truncated assertion repairs keep the original expression error', async () => {
+  const { llm, requests } = workflowAssertModel(
+    inventorySteps(BROKEN_ASSERT_EXPRESSION),
+    () => '',
+    (attempt) => attempt === 2 ? { finishReason: 'length', outputTokens: 4096 } : { outputTokens: 256 },
+  )
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-repair-empty',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const completed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'completed', start)
+    assert.equal(completed.payload.failure, undefined)
+    const repairs = requests.filter(isAssertRepairRequest)
+    assert.equal(repairs.length, 3)
+    for (const repair of repairs) expectIsolatedRepair(repair, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    const returned = requests.filter((request) => !isAssertRepairRequest(request)).at(-1)?.messages
+      .map((message) => message.content).join('\n') ?? ''
+    assert.match(returned, /T1006/)
+    assert.equal(returned.includes('not a single JSONata expression'), false)
+    assert.equal(listFileStarts(client, start), 1)
+  }, { llm })
+})
+
+test('a truncated assertion repair is not applied when the fragment still parses', async () => {
+  const { llm, requests } = workflowAssertModel(
+    inventorySteps(BROKEN_ASSERT_EXPRESSION),
+    () => 'true',
+    () => ({ finishReason: 'length', outputTokens: 4096 }),
+  )
+  await withRuntime(async (client) => {
+    const start = client.events.length
+    client.send('chat.message.send', {
+      clientMessageId: 'assert-expression-repair-truncated',
+      content: [{ type: 'text', text: ASSERT_REPAIR_USER_TEXT }],
+      autoStart: true,
+    })
+    const completed = await client.waitFor('run.state.changed', (event) => event.payload.status === 'completed', start)
+    assert.equal(completed.payload.failure, undefined)
+    const repairs = requests.filter(isAssertRepairRequest)
+    assert.equal(repairs.length, 3)
+    for (const repair of repairs) expectIsolatedRepair(repair, BROKEN_ASSERT_EXPRESSION, READABLE_STARTSWITH_ERROR)
+    const returned = requests.filter((request) => !isAssertRepairRequest(request)).at(-1)?.messages
+      .map((message) => message.content).join('\n') ?? ''
+    assert.match(returned, /T1006/)
+    assert.equal(listFileStarts(client, start), 1)
   }, { llm })
 })
 

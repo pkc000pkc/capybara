@@ -533,8 +533,30 @@ export function compileGeneratedWorkflow(
 
 export const MAX_ASSERT_EXPRESSION_REPAIRS = 3
 
+/** Above the previous 256-token cap so a reasoning reply is less likely to come back empty. */
+export const ASSERT_EXPRESSION_REPAIR_MAX_TOKENS = 4096
+
 export const ASSERT_EXPRESSION_REPAIR_INSTRUCTION =
   'Do not change the original intent of this expression; only rewrite it into valid JSONata; return only the new expression.'
+
+export type AssertRepairOutputKind = 'empty' | 'truncated' | 'expression' | 'rejected'
+
+/**
+ * An empty reply, or one cut off by the output limit, is not a rewrite.
+ * The caller keeps the original expression error.
+ */
+export function classifyAssertRepairOutput(
+  text: string,
+  options: { finishReason?: string; outputTokens?: number; maxTokens?: number } = {},
+): AssertRepairOutputKind {
+  const trimmed = text.trim()
+  const reason = options.finishReason?.toLowerCase() ?? ''
+  const cutOff = reason === 'length' || reason.includes('length')
+  if (!trimmed) return 'empty'
+  if (cutOff) return 'truncated'
+  if (extractSingleJsonataExpression(trimmed)) return 'expression'
+  return 'rejected'
+}
 
 export type WorkflowExpressionOrigin = 'assertion' | 'assertion-input'
 

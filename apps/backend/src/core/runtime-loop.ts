@@ -131,12 +131,14 @@ import {
   transformWorkflowItems,
   assertWorkflowValue,
   assertExpressionRepairPrompt,
+  classifyAssertRepairOutput,
   compileGeneratedWorkflow,
   extractSingleJsonataExpression,
   needsWorkflowOutput,
   replaceWorkflowExpression,
   resolveWorkflowValue,
   workflowCondition,
+  ASSERT_EXPRESSION_REPAIR_MAX_TOKENS,
   MAX_ASSERT_EXPRESSION_REPAIRS,
   WorkflowExpressionError,
   type GeneratedWorkflowDefinition,
@@ -237,7 +239,8 @@ import { RuntimeActivityState } from '#core/runtime-activity-state'
 import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-policy'
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
-import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
+import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult, appworldExecutableCode, appworldUnknownLiteralWriteTargets, semanticPrewriteGateMessage, semanticPrewriteRepeatKey } from '#core/runtime-semantic-ledger'
+import { relationshipSourceBlock, relationshipSourceFailure } from '#core/relationship-source-gate'
 import { withNormalizedAppworldAnswer } from '#core/answer-normalization'
 import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
@@ -698,6 +701,9 @@ export class RuntimeLoop extends Loop {
     count: number
     code: string
   }>()
+  /** Same prewrite-blocked code, counted so the next model call is not spent retrying it. */
+  private readonly semanticPrewriteRepeats = new Map<string, number>()
+  private repeatedPrewriteHalt?: { message: string; details: JsonObject }
   private workflowDefinitions = new Map<string, GeneratedWorkflowDefinition>()
   private workflowData = new Map<string, WorkflowExecutionData>()
   private toolRound = 0
@@ -3030,6 +3036,8 @@ export class RuntimeLoop extends Loop {
     this.pendingToolCalls.clear()
     this.pendingWorkflowCalls.clear()
     this.repeatedToolFailures.clear()
+    this.semanticPrewriteRepeats.clear()
+    this.repeatedPrewriteHalt = undefined
     this.workflowDefinitions.clear()
     this.workflowData.clear()
     this.workflowRevision += 1
@@ -4407,11 +4415,19 @@ export class RuntimeLoop extends Loop {
         return
       }
       let outcome = await this.tryWorkflowAssertion(definition, data)
+      const rootExpressionError = !outcome.ok && outcome.kind === 'expression' ? outcome.error : undefined
       while (!outcome.ok && outcome.kind === 'expression') {
-        if (this.assertExpressionRepairs >= MAX_ASSERT_EXPRESSION_REPAIRS) throw outcome.error
+        if (this.assertExpressionRepairs >= MAX_ASSERT_EXPRESSION_REPAIRS) {
+          this.returnUnrepairedAssertion(planId, sourceStepId, definition, data, outcome.error, step, correlationId)
+          return
+        }
         this.assertExpressionRepairs += 1
-        const replacement = await this.regenerateAssertExpression(outcome.error, step, correlationId)
-        if (!replacement || !replaceWorkflowExpression(definition, outcome.error, replacement)) {
+        const repair = await this.regenerateAssertExpression(outcome.error, step, correlationId)
+        if (repair.disposition === 'preserve') {
+          outcome = { ok: false, kind: 'expression', error: rootExpressionError ?? outcome.error }
+          continue
+        }
+        if (!repair.expression || !replaceWorkflowExpression(definition, outcome.error, repair.expression)) {
           outcome = {
             ok: false,
             kind: 'expression',
@@ -4485,18 +4501,55 @@ export class RuntimeLoop extends Loop {
    * Isolated rewrite of one failing assertion expression. The request contains
    * only that expression, its readable error, and the fixed instruction.
    */
+  /**
+   * After three isolated attempts, the expression error goes back to the main
+   * loop. The run stays open so the agent can still call complete_task.
+   * A false assertion is not repaired and does not take this path.
+   */
+  private returnUnrepairedAssertion(
+    planId: string,
+    sourceStepId: string,
+    definition: WorkflowAssertStep,
+    data: WorkflowExecutionData,
+    error: WorkflowExpressionError,
+    step: TimelineStep,
+    correlationId: string,
+  ): void {
+    data.steps[sourceStepId] = {
+      status: 'failed',
+      output: {
+        ok: false,
+        error: {
+          code: 'WORKFLOW_ASSERT_EXPRESSION',
+          message: error.message,
+          expression: error.expression,
+          detail: error.detail,
+        },
+      },
+    }
+    this.failGeneratedWorkflow(planId, sourceStepId, error, correlationId)
+    step.detail = {
+      ...(step.detail ?? {}),
+      workflowNodeFailed: true,
+      expression: definition.expression,
+      definition: toJsonValue(definition),
+      assertExpressionRepairs: this.assertExpressionRepairs,
+      assertionReturnedToMainLoop: true,
+    }
+  }
+
   private async regenerateAssertExpression(
     error: WorkflowExpressionError,
     step: TimelineStep,
     correlationId: string,
-  ): Promise<string | undefined> {
+  ): Promise<{ disposition: 'preserve' } | { disposition: 'replace'; expression?: string }> {
     this.refreshProjectLlm()
     const content = assertExpressionRepairPrompt(error.expression, error.detail)
     const request: LlmChatRequest = {
       messages: [{ role: 'user', content }],
       model: this.llm.getConfig().model,
       responseFormat: 'text',
-      maxTokens: 256,
+      maxTokens: ASSERT_EXPRESSION_REPAIR_MAX_TOKENS,
     }
     const llm = this.meteredLlm('assert_repair', this.llm, {
       requestId: `${step.id}:assert-expression-repair:${this.assertExpressionRepairs}`,
@@ -4516,12 +4569,18 @@ export class RuntimeLoop extends Loop {
       throw this.modelInvocationError(callError)
     }
     this.addUsage(response.usage)
-    const expression = extractSingleJsonataExpression(response.text)
+    const kind = classifyAssertRepairOutput(response.text, {
+      finishReason: response.finishReason,
+      outputTokens: response.usage?.outputTokens,
+      maxTokens: request.maxTokens,
+    })
+    const expression = kind === 'expression' ? extractSingleJsonataExpression(response.text) : undefined
     const responseArtifact = this.createArtifact('model-response', `Assertion expression repair · ${this.assertExpressionRepairs}`, {
       provider: response.provider,
       model: response.model,
       text: response.text,
       expression: expression ?? null,
+      repairOutput: kind,
       usage: response.usage ?? {},
       requestArtifactId: requestArtifact.id,
     }, correlationId)
@@ -4531,7 +4590,8 @@ export class RuntimeLoop extends Loop {
       assertExpressionRepairRequestArtifactId: requestArtifact.id,
       assertExpressionRepairResponseArtifactId: responseArtifact.id,
     }
-    return expression
+    if (kind === 'empty' || kind === 'truncated') return { disposition: 'preserve' }
+    return { disposition: 'replace', ...(expression ? { expression } : {}) }
   }
 
   private async executeWorkflowSchemaNode(step: TimelineStep, correlationId: string): Promise<void> {
@@ -5493,6 +5553,11 @@ export class RuntimeLoop extends Loop {
     correlationId: string,
     generation: number,
   ): Promise<void> {
+    if (this.repeatedPrewriteHalt) {
+      const halt = this.repeatedPrewriteHalt
+      this.repeatedPrewriteHalt = undefined
+      throw new RuntimeStageError('tool_dispatch', 'REPEATED_TOOL_FAILURE', halt.message, false, halt.details)
+    }
     this.reconcileChildAssignments()
     if (this.taskControl.branchBlocks?.length) {
       this.waits = this.getWaitStore().expire(this.waitBinding())
@@ -6945,6 +7010,9 @@ export class RuntimeLoop extends Loop {
     const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
       && request.name === 'appworld_execute'
       && semanticSideEffect.intent.mutationOperations.length > 0
+    const relationshipSource = instructionScope || request.name !== 'appworld_execute'
+      ? undefined
+      : relationshipSourceBlock(this.appworldTaskInstruction(), request.arguments)
     if (instructionScope) {
       const failure = instructionScopeFailure(instructionScope)
       result = {
@@ -6956,15 +7024,41 @@ export class RuntimeLoop extends Loop {
         completedAt: now(),
         durationMs: 0,
       }
+    } else if (relationshipSource) {
+      const failure = relationshipSourceFailure(relationshipSource)
+      result = {
+        id: request.id,
+        name: request.name,
+        ok: false,
+        error: failure,
+        startedAt,
+        completedAt: now(),
+        durationMs: 0,
+      }
     } else if (semanticPrewriteBlocked) {
+      const knownEntityIds = this.semanticState.observations.flatMap(observation => observation.entitySnapshots.map(snapshot => snapshot.entityId))
+      const blockedLiterals = appworldUnknownLiteralWriteTargets(request.arguments, knownEntityIds)
+      const repeatCount = this.noteSemanticPrewriteRepeat(appworldExecutableCode(request.arguments), blockedLiterals)
+      if (repeatCount >= 2) {
+        this.repeatedPrewriteHalt = {
+          message: blockedLiterals.length > 0
+            ? `SEMANTIC_PREWRITE_GATE blocked the same code again. Blocked literal write targets: ${blockedLiterals.join(', ')}. Automatic retry stopped.`
+            : 'SEMANTIC_PREWRITE_GATE blocked the same code again. Automatic retry stopped.',
+          details: { blockedLiterals, policy: 'stop_repeated_semantic_prewrite', count: repeatCount },
+        }
+      }
       result = {
         id: request.id,
         name: request.name,
         ok: false,
         error: {
           code: 'SEMANTIC_PREWRITE_GATE',
-          message: 'AppWorld mutation requires a preceding observation or an explicit target reference.',
-          details: { semanticIntentId: semanticSideEffect.intent.id, mutationOperations: semanticSideEffect.intent.mutationOperations },
+          message: semanticPrewriteGateMessage(blockedLiterals),
+          details: {
+            semanticIntentId: semanticSideEffect.intent.id,
+            mutationOperations: semanticSideEffect.intent.mutationOperations,
+            blockedLiterals,
+          },
         },
         startedAt,
         completedAt: now(),
@@ -7247,7 +7341,7 @@ export class RuntimeLoop extends Loop {
     this.publishRenderedMessages(correlationId)
     this.pendingToolCalls.delete(step.id)
     this.updateRuntimeStatus({ queueDepth: this.pendingToolCalls.size }, correlationId)
-    if (!result.ok && repeatedFailureCount >= 2) {
+    if (!result.ok && repeatedFailureCount >= 2 && result.error?.code !== 'SEMANTIC_PREWRITE_GATE') {
       step.detail = {
         ...(step.detail ?? {}),
         repeatGuard: {
@@ -7300,6 +7394,13 @@ export class RuntimeLoop extends Loop {
     const parent = plan.nodes.find(item => item.id === sourceId)
     this.updateWorkflowNode(planId, sourceId, { status: 'completed', outputArtifactId: aggregate.id, completedAt,
       durationMs: parent?.startedAt ? Math.max(0, Date.parse(completedAt) - Date.parse(parent.startedAt)) : undefined }, correlationId)
+  }
+
+  private noteSemanticPrewriteRepeat(code: string, literals: readonly string[]): number {
+    const key = semanticPrewriteRepeatKey(code, literals)
+    const count = (this.semanticPrewriteRepeats.get(key) ?? 0) + 1
+    this.semanticPrewriteRepeats.set(key, count)
+    return count
   }
 
   private toolActionSignature(request: ToolCallRequest): string {

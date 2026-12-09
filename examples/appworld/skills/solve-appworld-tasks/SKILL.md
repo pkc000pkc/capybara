@@ -85,6 +85,17 @@ Revise the mismatched part and compare again when any of these is true:
 - The code changes something the instruction says to leave unchanged.
 - The code adds a condition the instruction does not state, and that condition changes the result.
 
+When the instruction names a relationship, the mutating code must include a `relationship_comparison` record before the mutation runs. Copy `instruction_sentence` from the current instruction text. Also record the code `filter`, the `source` the code actually calls, and the `field` in that source that expresses the named relationship. Do not write that sentence by restating the code. The runtime does not execute the mutation when the record is missing or that field cannot express the relationship, and it does not assign the relationship to one fixed app.
+
+```python
+relationship_comparison = {
+    "instruction_sentence": "<sentence copied from the current instruction>",
+    "filter": "<filter expression that also appears in this code>",
+    "source": "apis.<app>.<read_operation>",
+    "field": "<field that expresses the relationship named in that sentence>",
+}
+```
+
 Change state only when every requirement matches. After the change, read the state again and check it against the same instruction requirements. Do not use the code's own condition, or a result printed before the change, as the standard.
 
 If the code fails to run, repair only the error that blocks execution. Do not change what the instruction means while repairing it.

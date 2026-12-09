@@ -185,6 +185,38 @@ test('new wording authorizes a create only when it names that new resource', () 
   )?.blockedOperations, ['create_playlist'])
 })
 
+test('an add verb authorizes create only when its direct object is the attached content', () => {
+  const comment = 'Like the transaction and add a comment.'
+  assert.equal(appworldInstructionScopeBlock(comment, code([
+    'apis.venmo.like_transaction(transaction_id="observed")',
+    'apis.venmo.create_transaction_comment(transaction_id="observed", comment="thanks")',
+  ].join('\n'))), undefined)
+  assert.equal(appworldInstructionScopeBlock(
+    'Add a comment.',
+    code('apis.venmo.create_transaction_comment(transaction_id="observed", comment="thanks")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Add a comment.',
+    code('apis.venmo.create_transaction(amount=10)'),
+  )?.blockedOperations, ['create_transaction'])
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Add the chosen songs to the existing playlist.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+  assert.equal(appworldInstructionScopeBlock(
+    'Add the chosen songs to the existing playlist.',
+    code('apis.library.add_song_to_playlist(collection_id="existing", item_id="chosen")'),
+  ), undefined)
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Make a comment on the transaction.',
+    code('apis.venmo.create_transaction_comment(transaction_id="observed", comment="thanks")'),
+  )?.blockedOperations, ['create_transaction_comment'])
+  assert.deepEqual(appworldInstructionScopeBlock(
+    'Make a playlist for the chosen songs.',
+    code('apis.library.create_playlist(title="named")'),
+  )?.blockedOperations, ['create_playlist'])
+})
+
 test('explicit create and add authorize only those families', () => {
   const createOnly = 'Create a collection for the chosen items.'
   assert.equal(appworldInstructionScopeBlock(createOnly, code('apis.library.create_playlist(title="new")')), undefined)

@@ -199,19 +199,152 @@ export function appworldMutationOperations(value: unknown): string[] {
   return [...new Set(matches.map(item => item.toLowerCase()))].slice(0, 32)
 }
 
-function literalTargetRefs(value: unknown): string[] {
-  const text = typeof value === 'string'
-    ? value
-    : isObject(value) && typeof value.code === 'string'
-      ? value.code
-      : ''
+const MUTATION_OPERATION = /^(?:create|append|insert|add|merge|update|delete|remove|send|like|comment|request|terminate|cancel)[A-Za-z0-9_]*$/i
+const IDENTITY_ARGUMENT = /^(?:id|ids|email|emails|username|user)$|_(?:id|ids|email|emails|username)$/i
+
+export function appworldExecutableCode(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (isObject(value) && typeof value.code === 'string') return value.code
+  return ''
+}
+
+/** Same blocked call, ignoring comments and spacing, plus the literals that gate rejected. */
+export function semanticPrewriteRepeatKey(code: string, literals: readonly string[]): string {
+  const normalized = code.replace(/#[^\n]*/g, ' ').replace(/\s+/g, ' ').trim()
+  return `${normalized}\n${[...literals].sort().join('\n')}`
+}
+
+export function semanticPrewriteGateMessage(literals: readonly string[]): string {
+  if (literals.length === 0) return 'AppWorld mutation requires a preceding observation or an explicit target reference.'
+  return `SEMANTIC_PREWRITE_GATE: blocked unobserved literal write targets: ${literals.join(', ')}. A literal is a write target only when a mutation API receives it. A login username is not a write target.`
+}
+
+/**
+ * A write target is a literal passed into a mutation API as an identity argument.
+ * An assignment used only as a login username is not a write target.
+ */
+export function appworldLiteralWriteTargets(value: unknown): string[] {
+  const text = appworldExecutableCode(value)
   if (!text) return []
+  const assignments = literalAssignments(text)
   const refs = new Set<string>()
-  const pattern = /(?:\b(?:id|ids|user_id|transaction_id|track_id|playlist_id|email|emails)\b)\s*=\s*["']([^"']+)["']/gi
-  for (const match of text.matchAll(pattern)) {
-    if (match[1]?.trim()) refs.add(match[1].trim())
+  for (const call of apiCalls(text)) {
+    if (!MUTATION_OPERATION.test(call.operation)) continue
+    for (const arg of call.arguments) {
+      if (!arg.name || !IDENTITY_ARGUMENT.test(arg.name)) continue
+      const literal = arg.literal ?? (arg.variable ? assignments.get(arg.variable) : undefined)
+      if (literal?.trim()) refs.add(literal.trim())
+    }
   }
   return [...refs]
+}
+
+export function appworldUnknownLiteralWriteTargets(value: unknown, knownEntityIds: readonly string[]): string[] {
+  const known = new Set(knownEntityIds)
+  return appworldLiteralWriteTargets(value).filter(ref => !known.has(ref))
+}
+
+function literalAssignments(code: string): Map<string, string> {
+  const assignments = new Map<string, string>()
+  const pattern = /(?:^|[;\n])\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(['"])((?:\\.|(?!\2)[\s\S])*)\2/g
+  for (const match of code.matchAll(pattern)) {
+    const name = match[1]
+    const literal = match[3]?.replace(/\\(['"\\])/g, '$1')
+    if (name && literal?.trim()) assignments.set(name, literal.trim())
+  }
+  return assignments
+}
+
+interface ApiArgument {
+  name?: string
+  literal?: string
+  variable?: string
+}
+
+function apiCalls(code: string): Array<{ operation: string; arguments: ApiArgument[] }> {
+  const calls: Array<{ operation: string; arguments: ApiArgument[] }> = []
+  const pattern = /apis\.[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g
+  for (const match of code.matchAll(pattern)) {
+    const open = (match.index ?? 0) + match[0].length - 1
+    const close = matchingCloser(code, open, '(', ')')
+    if (close < 0) continue
+    calls.push({ operation: match[1] ?? '', arguments: parseCallArguments(code.slice(open + 1, close)) })
+  }
+  return calls
+}
+
+function parseCallArguments(source: string): ApiArgument[] {
+  const args: ApiArgument[] = []
+  for (const part of splitTopLevel(source, ',')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const keyword = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*([\s\S]+)$/)
+    const raw = (keyword?.[2] ?? trimmed).trim()
+    const quoted = raw.match(/^(['"])((?:\\.|(?!\1)[\s\S])*)\1$/)
+    const variable = raw.match(/^([A-Za-z_][A-Za-z0-9_]*)$/)
+    args.push({
+      ...(keyword?.[1] ? { name: keyword[1] } : {}),
+      ...(quoted?.[2] !== undefined ? { literal: quoted[2].replace(/\\(['"\\])/g, '$1').trim() } : {}),
+      ...(variable?.[1] ? { variable: variable[1] } : {}),
+    })
+  }
+  return args
+}
+
+function splitTopLevel(source: string, separator: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let quote: string | undefined
+  const depth = { '(': 0, '[': 0, '{': 0 }
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    if (quote) {
+      if (char === '\\') { index += 1; continue }
+      if (char === quote) quote = undefined
+      continue
+    }
+    if (char === '"' || char === "'") { quote = char; continue }
+    if (char === '#') {
+      const newline = source.indexOf('\n', index)
+      index = newline < 0 ? source.length : newline
+      continue
+    }
+    if (char === '(' || char === '[' || char === '{') depth[char] += 1
+    else if (char === ')' && depth['('] > 0) depth['('] -= 1
+    else if (char === ']' && depth['['] > 0) depth['['] -= 1
+    else if (char === '}' && depth['{'] > 0) depth['{'] -= 1
+    else if (char === separator && depth['('] === 0 && depth['['] === 0 && depth['{'] === 0) {
+      parts.push(source.slice(start, index))
+      start = index + 1
+    }
+  }
+  parts.push(source.slice(start))
+  return parts
+}
+
+function matchingCloser(source: string, open: number, openChar: string, closeChar: string): number {
+  let depth = 0
+  let quote: string | undefined
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index]
+    if (quote) {
+      if (char === '\\') { index += 1; continue }
+      if (char === quote) quote = undefined
+      continue
+    }
+    if (char === '"' || char === "'") { quote = char; continue }
+    if (char === '#') {
+      const newline = source.indexOf('\n', index)
+      index = newline < 0 ? source.length : newline
+      continue
+    }
+    if (char === openChar) depth += 1
+    else if (char === closeChar) {
+      depth -= 1
+      if (depth === 0) return index
+    }
+  }
+  return -1
 }
 
 function appworldActionLedger(value: unknown): RuntimeAppWorldActionLedger | undefined {
@@ -251,7 +384,7 @@ export function createSideEffectIntent(input: {
   const argumentHash = stableHash(input.arguments)
   const targetEntityIds = [...new Set([
     ...collectTargetRefs(input.arguments),
-    ...(input.toolName === 'appworld_execute' ? literalTargetRefs(input.arguments) : []),
+    ...(input.toolName === 'appworld_execute' ? appworldLiteralWriteTargets(input.arguments) : []),
   ])]
   const operations = input.toolName === 'appworld_execute'
     ? appworldMutationOperations(input.arguments)
@@ -259,7 +392,7 @@ export function createSideEffectIntent(input: {
   const verificationPlanId = `verification:${input.id}`
   const knownEntityIds = new Set(input.knownEntityIds ?? [])
   const unknownLiteralTarget = input.toolName === 'appworld_execute'
-    && literalTargetRefs(input.arguments).some(ref => !knownEntityIds.has(ref))
+    && appworldUnknownLiteralWriteTargets(input.arguments, [...knownEntityIds]).length > 0
   const validation = input.toolName === 'appworld_execute'
     ? (operations.length === 0 || (!unknownLiteralTarget && ((input.sourceRefs?.length ?? 0) > 0 || targetEntityIds.length > 0)) ? 'sufficient' : 'insufficient_evidence')
     : targetEntityIds.length > 0 || operations.length > 0 ? 'sufficient' : 'insufficient_evidence'
