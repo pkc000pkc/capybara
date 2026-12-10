@@ -440,6 +440,58 @@ function createBackendRuntimeManager({ emit, applicationHost, browserHost, openE
     const receiptId = `receipt:${crypto.randomUUID()}`;
     const requestId = receiptId;
     const text = typeof payload?.text === "string" && payload.text.trim() ? payload.text.trim() : "收到一条会话消息";
+    if (source.kind === "application") {
+      const runtime = [...runtimes.values()].find((item) => item.workspaceId === workspace.workspaceId && item.sessionId === target.id);
+      if (!runtime) throw new Error("目标会话没有已连接的 Agent，应用回叫无法启动运行");
+      const instruction = [
+        "应用回叫 Agent。这是一次真实运行，不要只回复已收到。",
+        "如果请求涉及行情研究的目标、缺数据、规则或再分析，调用 update_research_application 创建或更新应用，让应用自己写出页面，并把约定写入项目上下文。",
+        "",
+        `应用请求：${text}`,
+      ].join("\n");
+      const snapshot = runtime.loop.getSnapshot(0);
+      let autoStart = !["running", "waiting", "pause_requested", "interrupting"].includes(snapshot.run?.status);
+      const frame = {
+        version: 1,
+        kind: "command",
+        id: `application-call:${crypto.randomUUID()}`,
+        type: "chat.message.send",
+        sessionId: target.id,
+        timestamp: new Date().toISOString(),
+        payload: { clientMessageId: messageId, content: [{ type: "text", text: instruction }], autoStart },
+      };
+      try {
+        runtime.loop.validate(frame);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!autoStart || !/busy/i.test(message)) throw error;
+        autoStart = false;
+        frame.payload.autoStart = false;
+        runtime.loop.validate(frame);
+      }
+      runtime.loop.execute(frame, runtime.sequence + 1);
+      runtime.busy = ["running", "waiting", "pause_requested", "interrupting"].includes(runtime.loop.getSnapshot(0).run?.status);
+      scheduleSave(runtime);
+      const callbackText = autoStart ? `已启动 Agent 运行处理应用请求：${text}` : `已写入当前 Agent 运行：${text}`;
+      const createdAt = new Date().toISOString();
+      const payloadEnvelope = {
+        receiptId,
+        messageId,
+        status: autoStart ? "processing" : "queued",
+        receivedAt: createdAt,
+        deliveredAt: createdAt,
+        completedAt: createdAt,
+        traceRefs: { messageId },
+        source,
+        target,
+        callbackText,
+        agentRunStarted: autoStart,
+        idempotencyKey: idempotencyKey || messageId,
+      };
+      publish(runtime, { type: "session.message.completed", payload: payloadEnvelope });
+      publishSnapshot(runtime);
+      return { receiptId, messageId, callbackId: messageId, status: payloadEnvelope.status, source, target, callbackText, agentRunStarted: autoStart, traceRefs: { messageId } };
+    }
     await appendExternalMessage(store, targetSummary, { id: messageId, requestId, role: "user", text });
     const replyText = `我是${target.name}，职责是${target.description}。已收到来自${source.name}的消息：“${text}”。`;
     const replyId = `message:${crypto.randomUUID()}`;

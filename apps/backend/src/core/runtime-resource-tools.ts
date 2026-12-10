@@ -176,10 +176,45 @@ export const INTERNAL_RESOURCE_TOOLS: InternalResourceToolDefinition[] = [
     },
   },
   {
+    name: 'update_research_application',
+    permissions: ['filesystem:write'],
+    descriptionVariable: 'update_research_application_tool_description',
+    defaultDescription: 'Create or update the project market-research application from a persistent natural-language goal. Reshape its pages and rules, start the application so it fetches, analyzes, and writes its own pages, and record agreements into project context. Use this instead of re-running a fixed dashboard template. The human reads the application page.',
+    sideEffects: 'workspace-write',
+    replay: 'confirm',
+    parameters: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', minLength: 1, maxLength: 4_000 },
+        ticker: { type: 'string', pattern: '^\\d{6}$' },
+        report_urls: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 30 },
+        agreements: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 500 }, maxItems: 20 },
+        rules: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 500 }, maxItems: 20 },
+        pages: {
+          type: 'array',
+          maxItems: 8,
+          items: {
+            type: 'object',
+            properties: {
+              page_id: { type: 'string', minLength: 1, maxLength: 64 },
+              title: { type: 'string', minLength: 1, maxLength: 120 },
+              sections: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, maxItems: 12 },
+            },
+            required: ['page_id', 'title'],
+            additionalProperties: false,
+          },
+        },
+        name: { type: 'string', minLength: 1, maxLength: 80 },
+        interval_ms: { type: 'integer', minimum: 5_000, maximum: 86_400_000 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'market_research',
     permissions: ['filesystem:write', 'process:execute'],
     descriptionVariable: 'market_research_tool_description',
-    defaultDescription: 'Run a verified stock research workflow: fetch recent daily data, quarantine explicit research PDFs, run local Python analysis, publish a local dashboard, and return a review-only recommendation. For 000682, report_urls may be omitted to use the configured three-year source set.',
+    defaultDescription: 'Run the legacy verified stock research workflow: fetch recent daily data, quarantine explicit research PDFs, run local Python analysis, publish a local dashboard, and return a review-only recommendation. For 000682, report_urls may be omitted to use the configured three-year source set. To create or reshape the project application, use update_research_application.',
     sideEffects: 'workspace-write',
     replay: 'confirm',
     parameters: {
