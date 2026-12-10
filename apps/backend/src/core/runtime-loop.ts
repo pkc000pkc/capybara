@@ -131,12 +131,14 @@ import {
   transformWorkflowItems,
   assertWorkflowValue,
   assertExpressionRepairPrompt,
+  classifyAssertRepairOutput,
   compileGeneratedWorkflow,
   extractSingleJsonataExpression,
   needsWorkflowOutput,
   replaceWorkflowExpression,
   resolveWorkflowValue,
   workflowCondition,
+  ASSERT_EXPRESSION_REPAIR_MAX_TOKENS,
   MAX_ASSERT_EXPRESSION_REPAIRS,
   WorkflowExpressionError,
   type GeneratedWorkflowDefinition,
@@ -239,7 +241,7 @@ import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage,
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
 import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
 import { withNormalizedAppworldAnswer } from '#core/answer-normalization'
-import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
+import { selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -4407,11 +4409,19 @@ export class RuntimeLoop extends Loop {
         return
       }
       let outcome = await this.tryWorkflowAssertion(definition, data)
+      const rootExpressionError = !outcome.ok && outcome.kind === 'expression' ? outcome.error : undefined
       while (!outcome.ok && outcome.kind === 'expression') {
-        if (this.assertExpressionRepairs >= MAX_ASSERT_EXPRESSION_REPAIRS) throw outcome.error
+        if (this.assertExpressionRepairs >= MAX_ASSERT_EXPRESSION_REPAIRS) {
+          this.returnUnrepairedAssertion(planId, sourceStepId, definition, data, outcome.error, step, correlationId)
+          return
+        }
         this.assertExpressionRepairs += 1
-        const replacement = await this.regenerateAssertExpression(outcome.error, step, correlationId)
-        if (!replacement || !replaceWorkflowExpression(definition, outcome.error, replacement)) {
+        const repair = await this.regenerateAssertExpression(outcome.error, step, correlationId)
+        if (repair.disposition === 'preserve') {
+          outcome = { ok: false, kind: 'expression', error: rootExpressionError ?? outcome.error }
+          continue
+        }
+        if (!repair.expression || !replaceWorkflowExpression(definition, outcome.error, repair.expression)) {
           outcome = {
             ok: false,
             kind: 'expression',
@@ -4485,18 +4495,55 @@ export class RuntimeLoop extends Loop {
    * Isolated rewrite of one failing assertion expression. The request contains
    * only that expression, its readable error, and the fixed instruction.
    */
+  /**
+   * After three isolated attempts, the expression error goes back to the main
+   * loop. The run stays open so the agent can still call complete_task.
+   * A false assertion is not repaired and does not take this path.
+   */
+  private returnUnrepairedAssertion(
+    planId: string,
+    sourceStepId: string,
+    definition: WorkflowAssertStep,
+    data: WorkflowExecutionData,
+    error: WorkflowExpressionError,
+    step: TimelineStep,
+    correlationId: string,
+  ): void {
+    data.steps[sourceStepId] = {
+      status: 'failed',
+      output: {
+        ok: false,
+        error: {
+          code: 'WORKFLOW_ASSERT_EXPRESSION',
+          message: error.message,
+          expression: error.expression,
+          detail: error.detail,
+        },
+      },
+    }
+    this.failGeneratedWorkflow(planId, sourceStepId, error, correlationId)
+    step.detail = {
+      ...(step.detail ?? {}),
+      workflowNodeFailed: true,
+      expression: definition.expression,
+      definition: toJsonValue(definition),
+      assertExpressionRepairs: this.assertExpressionRepairs,
+      assertionReturnedToMainLoop: true,
+    }
+  }
+
   private async regenerateAssertExpression(
     error: WorkflowExpressionError,
     step: TimelineStep,
     correlationId: string,
-  ): Promise<string | undefined> {
+  ): Promise<{ disposition: 'preserve' } | { disposition: 'replace'; expression?: string }> {
     this.refreshProjectLlm()
     const content = assertExpressionRepairPrompt(error.expression, error.detail)
     const request: LlmChatRequest = {
       messages: [{ role: 'user', content }],
       model: this.llm.getConfig().model,
       responseFormat: 'text',
-      maxTokens: 256,
+      maxTokens: ASSERT_EXPRESSION_REPAIR_MAX_TOKENS,
     }
     const llm = this.meteredLlm('assert_repair', this.llm, {
       requestId: `${step.id}:assert-expression-repair:${this.assertExpressionRepairs}`,
@@ -4516,12 +4563,18 @@ export class RuntimeLoop extends Loop {
       throw this.modelInvocationError(callError)
     }
     this.addUsage(response.usage)
-    const expression = extractSingleJsonataExpression(response.text)
+    const kind = classifyAssertRepairOutput(response.text, {
+      finishReason: response.finishReason,
+      outputTokens: response.usage?.outputTokens,
+      maxTokens: request.maxTokens,
+    })
+    const expression = kind === 'expression' ? extractSingleJsonataExpression(response.text) : undefined
     const responseArtifact = this.createArtifact('model-response', `Assertion expression repair · ${this.assertExpressionRepairs}`, {
       provider: response.provider,
       model: response.model,
       text: response.text,
       expression: expression ?? null,
+      repairOutput: kind,
       usage: response.usage ?? {},
       requestArtifactId: requestArtifact.id,
     }, correlationId)
@@ -4531,7 +4584,8 @@ export class RuntimeLoop extends Loop {
       assertExpressionRepairRequestArtifactId: requestArtifact.id,
       assertExpressionRepairResponseArtifactId: responseArtifact.id,
     }
-    return expression
+    if (kind === 'empty' || kind === 'truncated') return { disposition: 'preserve' }
+    return { disposition: 'replace', ...(expression ? { expression } : {}) }
   }
 
   private async executeWorkflowSchemaNode(step: TimelineStep, correlationId: string): Promise<void> {
@@ -6936,41 +6990,7 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
-    const instructionScope = evaluateInstructionScope({
-      instruction: this.appworldTaskInstruction(),
-      toolName: request.name,
-      args: request.arguments,
-      sideEffects: projectTool?.sideEffects ?? internalTool?.sideEffects ?? 'none',
-    })
-    const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
-      && request.name === 'appworld_execute'
-      && semanticSideEffect.intent.mutationOperations.length > 0
-    if (instructionScope) {
-      const failure = instructionScopeFailure(instructionScope)
-      result = {
-        id: request.id,
-        name: request.name,
-        ok: false,
-        error: failure,
-        startedAt,
-        completedAt: now(),
-        durationMs: 0,
-      }
-    } else if (semanticPrewriteBlocked) {
-      result = {
-        id: request.id,
-        name: request.name,
-        ok: false,
-        error: {
-          code: 'SEMANTIC_PREWRITE_GATE',
-          message: 'AppWorld mutation requires a preceding observation or an explicit target reference.',
-          details: { semanticIntentId: semanticSideEffect.intent.id, mutationOperations: semanticSideEffect.intent.mutationOperations },
-        },
-        startedAt,
-        completedAt: now(),
-        durationMs: 0,
-      }
-    } else if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
+    if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
       result = { id: request.id, name: request.name, ok: false, source: recordedMcp?.source, startedAt, completedAt: now(), durationMs: 0,
         error: { code: 'MCP_INPUT_REQUIRED', message: 'The original Workflow input record was recovered', details: { requestId: recordedWorkflowForm.id } } }
     } else if (recordedMcp) {

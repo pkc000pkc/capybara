@@ -1,11 +1,15 @@
 import { appworldMutationOperations } from '#core/runtime-semantic-ledger'
 
 /**
- * Production instruction-scope gate.
+ * Classifies whether a write matches the user instruction.
  * The allowed text is the user instruction stored on the run, or the parent
  * instruction passed into a child. A model plan cannot widen it.
  *
- * The gate blocks improvisation, not an instructed change. Creating, adding,
+ * The runtime does not reject a tool call from this classification. An
+ * appworld_execute call is dispatched even when blocked operations are reported.
+ * The skill prompt still asks the model to compare the instruction with the code.
+ *
+ * The classifier describes improvisation, not an instructed change. Creating, adding,
  * appending, or merging new content is blocked unless the instruction asks for
  * that new content, including when the model is only trying to satisfy a lookup
  * or a constraint. Sending, updating, deleting, and playing an existing resource
@@ -143,25 +147,8 @@ export function instructionScopeBlock(input: {
   return { blockedOperations }
 }
 
-export function instructionScopeFailure(block: InstructionScopeBlock): {
-  code: 'INSTRUCTION_SCOPE_GATE'
-  message: string
-  details: { blockedOperations: string[] }
-} {
-  const names = block.blockedOperations.join(', ')
-  return {
-    code: 'INSTRUCTION_SCOPE_GATE',
-    message: `INSTRUCTION_SCOPE_GATE: The task instruction did not ask for these new-content operations: ${names}. Use an already-existing match instead of creating or adding content.`,
-    details: { blockedOperations: [...block.blockedOperations] },
-  }
-}
-
 export function appworldInstructionScopeBlock(instruction: string, args: unknown): InstructionScopeBlock | undefined {
   return instructionScopeBlock({ instruction, toolName: 'appworld_execute', args, sideEffects: 'external' })
-}
-
-export function appworldInstructionScopeFailure(block: InstructionScopeBlock): ReturnType<typeof instructionScopeFailure> {
-  return instructionScopeFailure(block)
 }
 
 function resourceOperations(toolName: string, args: unknown): string[] {
@@ -198,11 +185,48 @@ function operationAuthorized(instruction: string, operation: string): boolean {
  * New collections and items stay blocked. A create call that only sends or pays
  * does not. Asking for a new resource of the API's type, such as "a new playlist",
  * authorizes that create call. The bare word "new" does not.
+ * An add-family verb authorizes a create call only when its direct object is the
+ * content that call attaches onto an existing record. Adding into a container
+ * does not authorize creating that container, and the add-family list is not
+ * copied into the create-family list.
  */
 function inventAuthorized(instruction: string, operation: string, family: InventFamily): boolean {
   if (mentions(instruction, INVENT_VERBS[family])) return true
   if (family === 'create' && requestsNewResource(instruction, operation)) return true
-  return family === 'create' && ACTION_CARRIERS.test(operation) && mentions(instruction, CHANGE_VERBS.send)
+  if (family === 'create' && ACTION_CARRIERS.test(operation) && mentions(instruction, CHANGE_VERBS.send)) return true
+  return family === 'create' && addAttachesCreatedContent(instruction, operation)
+}
+
+/**
+ * create_transaction_comment attaches a comment onto a transaction.
+ * The last name segment is the attached content; an earlier segment is the
+ * existing record. A one-segment create, such as create_playlist, is the
+ * container itself and is not authorized by an add verb.
+ */
+function addAttachesCreatedContent(instruction: string, operation: string): boolean {
+  if (!operation.startsWith('create_')) return false
+  const parts = operation.slice('create_'.length).split('_').filter(Boolean)
+  const content = parts.length >= 2 ? parts.at(-1) : undefined
+  if (!content || content.length < 3) return false
+  return addDirectObjectIs(instruction, content)
+}
+
+function addDirectObjectIs(instruction: string, content: string): boolean {
+  const text = instruction.normalize('NFKC').toLowerCase().replaceAll('’', "'")
+  const noun = new RegExp(`\\b${content.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:s|es)?\\b`, 'iu')
+  for (const verb of INVENT_VERBS.add) {
+    if (!/^[\u0000-\u007f]+$/.test(verb)) continue
+    const verbPattern = new RegExp(`\\b${verb}\\b`, 'gu')
+    for (const match of text.matchAll(verbPattern)) {
+      const index = match.index ?? 0
+      const prefix = text.slice(Math.max(0, index - 16), index)
+      if (NEGATED_VERB.test(prefix) || NEGATED_ZH.test(prefix)) continue
+      const clause = text.slice(index + verb.length).split(/[.!?\n]/)[0] ?? ''
+      const directObject = clause.split(/\b(?:to|into|onto)\b/u)[0] ?? ''
+      if (noun.test(directObject)) return true
+    }
+  }
+  return false
 }
 
 function createResourceName(operation: string): string | undefined {

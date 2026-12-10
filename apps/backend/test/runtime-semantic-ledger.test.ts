@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { RuntimeObservation } from '#protocol/runtime-protocol'
+import fs from 'node:fs'
 import {
+  appworldLiteralWriteTargets,
+  appworldUnknownLiteralWriteTargets,
   createDerivedSet,
   createRuntimeSemanticState,
   createSideEffectIntent,
@@ -109,7 +112,7 @@ test('side effect intent creates a verification plan and AppWorld completion is 
   assert.deepEqual(passed.operationBundle?.receiptRefs, ['artifact-result', 'artifact-complete'])
 })
 
-test('AppWorld mutation without observed evidence is marked for the pre-write gate', () => {
+test('AppWorld mutation without observed evidence records insufficient evidence', () => {
   const intent = createSideEffectIntent({
     id: 'intent-unobserved',
     runId: 'run-1',
@@ -123,6 +126,66 @@ test('AppWorld mutation without observed evidence is marked for the pre-write ga
   })
   assert.equal(intent?.intent.validation, 'insufficient_evidence')
   assert.deepEqual(intent?.intent.mutationOperations, ['create_payment_request'])
+})
+
+test('a literal used only as a login username is not a write target', () => {
+  const code = [
+    "email = 'lindseysimpson@gmail.com'",
+    'password = "secret"',
+    'apis.venmo.login(username=email, password=password)',
+    'apis.venmo.create_payment_request(amount=45.5)',
+  ].join('\n')
+  assert.deepEqual(appworldLiteralWriteTargets({ code }), [])
+  const intent = createSideEffectIntent({
+    id: 'intent-login-email',
+    runId: 'run-1',
+    stepId: 'step-1',
+    callId: 'call-1',
+    toolName: 'appworld_execute',
+    arguments: { code },
+    sideEffects: 'external',
+    sourceRefs: ['artifact-login'],
+    knownEntityIds: ['user-2'],
+    createdAt: '2026-11-29T00:00:00.000Z',
+  })
+  assert.equal(intent?.intent.validation, 'sufficient')
+  assert.deepEqual(intent?.intent.targetEntityIds, [])
+})
+
+test('a literal passed into a mutation stays a write target after it was also used to log in', () => {
+  const code = [
+    "email = 'lindseysimpson@gmail.com'",
+    'apis.venmo.login(username=email, password="secret")',
+    'apis.venmo.create_payment_request(email=email, amount=45.5)',
+  ].join('\n')
+  assert.deepEqual(appworldLiteralWriteTargets({ code }), ['lindseysimpson@gmail.com'])
+  const unknown = appworldUnknownLiteralWriteTargets({ code }, ['user-2'])
+  assert.deepEqual(unknown, ['lindseysimpson@gmail.com'])
+  const intent = createSideEffectIntent({
+    id: 'intent-login-and-write',
+    runId: 'run-1',
+    stepId: 'step-1',
+    callId: 'call-1',
+    toolName: 'appworld_execute',
+    arguments: { code },
+    sideEffects: 'external',
+    sourceRefs: ['artifact-login'],
+    knownEntityIds: ['user-2'],
+    createdAt: '2026-11-29T00:00:00.000Z',
+  })
+  assert.equal(intent?.intent.validation, 'insufficient_evidence')
+  assert.deepEqual(intent?.intent.targetEntityIds, ['lindseysimpson@gmail.com'])
+})
+
+test('an unobserved AppWorld write does not halt the next model call', () => {
+  const source = fs.readFileSync(new URL('../src/core/runtime-loop.ts', import.meta.url), 'utf8')
+  const modelStep = source.indexOf('private async executeModelStep(')
+  const modelCall = source.indexOf('this.meteredLlm(currentExecution.phase', modelStep)
+  assert.ok(modelStep > 0)
+  assert.ok(modelCall > modelStep)
+  assert.equal(source.includes('repeatedPrewriteHalt'), false)
+  assert.equal(source.includes('SEMANTIC_PREWRITE_GATE'), false)
+  assert.equal(source.includes('stop_repeated_semantic_prewrite'), false)
 })
 
 test('AppWorld literal targets must be present in observed entity IDs', () => {

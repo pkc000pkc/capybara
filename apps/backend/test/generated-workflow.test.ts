@@ -4,6 +4,7 @@ import {
   assertWorkflowValue,
   compileGeneratedWorkflow,
   evaluateWorkflowExpression,
+  classifyAssertRepairOutput,
   extractSingleJsonataExpression,
   parseGeneratedWorkflow,
   replaceWorkflowExpression,
@@ -186,6 +187,15 @@ test('a single rewritten expression is accepted and prose is not', () => {
   assert.equal(extractSingleJsonataExpression('Please rewrite it yourself.'), undefined)
   assert.equal(extractSingleJsonataExpression('Sure, here is a rewritten expression:\ntrue'), undefined)
   assert.equal(extractSingleJsonataExpression(''), undefined)
+})
+
+test('empty or truncated assertion repair output is not a rewrite', () => {
+  assert.equal(classifyAssertRepairOutput(''), 'empty')
+  assert.equal(classifyAssertRepairOutput('   '), 'empty')
+  assert.equal(classifyAssertRepairOutput('', { finishReason: 'length', outputTokens: 256, maxTokens: 256 }), 'empty')
+  assert.equal(classifyAssertRepairOutput('true', { finishReason: 'length', outputTokens: 4096, maxTokens: 4096 }), 'truncated')
+  assert.equal(classifyAssertRepairOutput('true', { finishReason: 'stop', outputTokens: 4, maxTokens: 4096 }), 'expression')
+  assert.equal(classifyAssertRepairOutput('Please rewrite it yourself.', { finishReason: 'stop' }), 'rejected')
 })
 
 test('assertion repair replaces only the failing expression', () => {
