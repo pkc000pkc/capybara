@@ -10,8 +10,6 @@ import {
   createSideEffectIntent,
   delegationRecommendation,
   replaceSemanticObservation,
-  semanticPrewriteGateMessage,
-  semanticPrewriteRepeatKey,
   semanticRuntimeProjection,
   semanticObservationWithSnapshots,
   updateSideEffectResult,
@@ -114,7 +112,7 @@ test('side effect intent creates a verification plan and AppWorld completion is 
   assert.deepEqual(passed.operationBundle?.receiptRefs, ['artifact-result', 'artifact-complete'])
 })
 
-test('AppWorld mutation without observed evidence is marked for the pre-write gate', () => {
+test('AppWorld mutation without observed evidence records insufficient evidence', () => {
   const intent = createSideEffectIntent({
     id: 'intent-unobserved',
     runId: 'run-1',
@@ -163,7 +161,6 @@ test('a literal passed into a mutation stays a write target after it was also us
   assert.deepEqual(appworldLiteralWriteTargets({ code }), ['lindseysimpson@gmail.com'])
   const unknown = appworldUnknownLiteralWriteTargets({ code }, ['user-2'])
   assert.deepEqual(unknown, ['lindseysimpson@gmail.com'])
-  assert.match(semanticPrewriteGateMessage(unknown), /lindseysimpson@gmail.com/)
   const intent = createSideEffectIntent({
     id: 'intent-login-and-write',
     runId: 'run-1',
@@ -180,23 +177,15 @@ test('a literal passed into a mutation stays a write target after it was also us
   assert.deepEqual(intent?.intent.targetEntityIds, ['lindseysimpson@gmail.com'])
 })
 
-test('the same prewrite-blocked code keeps one repeat key across spacing and comments', () => {
-  const literals = ['lindseysimpson@gmail.com']
-  const left = semanticPrewriteRepeatKey("email = 'lindseysimpson@gmail.com'\napis.venmo.create_payment_request(email=email)", literals)
-  const right = semanticPrewriteRepeatKey("email = 'lindseysimpson@gmail.com'  # login\n\napis.venmo.create_payment_request(email=email)", literals)
-  assert.equal(left, right)
-  assert.notEqual(left, semanticPrewriteRepeatKey('apis.venmo.create_payment_request(user_id="user-2")', ['user-2']))
-})
-
-test('a repeated semantic prewrite block stops before the next model call', () => {
+test('an unobserved AppWorld write does not halt the next model call', () => {
   const source = fs.readFileSync(new URL('../src/core/runtime-loop.ts', import.meta.url), 'utf8')
   const modelStep = source.indexOf('private async executeModelStep(')
-  const halt = source.indexOf('this.repeatedPrewriteHalt', modelStep)
   const modelCall = source.indexOf('this.meteredLlm(currentExecution.phase', modelStep)
   assert.ok(modelStep > 0)
-  assert.ok(halt > modelStep)
-  assert.ok(modelCall > halt)
-  assert.match(source, /Blocked literal write targets/)
+  assert.ok(modelCall > modelStep)
+  assert.equal(source.includes('repeatedPrewriteHalt'), false)
+  assert.equal(source.includes('SEMANTIC_PREWRITE_GATE'), false)
+  assert.equal(source.includes('stop_repeated_semantic_prewrite'), false)
 })
 
 test('AppWorld literal targets must be present in observed entity IDs', () => {

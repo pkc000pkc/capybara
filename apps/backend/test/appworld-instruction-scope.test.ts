@@ -4,7 +4,6 @@ import test from 'node:test'
 import vm from 'node:vm'
 import {
   appworldInstructionScopeBlock,
-  appworldInstructionScopeFailure,
   selectAppworldTaskInstruction,
 } from '#core/appworld-instruction-scope'
 import { compileHookSource } from '#core/hooks/hook-registry'
@@ -30,14 +29,6 @@ test('playing an existing collection does not authorize create, add, or queue as
     'add_to_queue',
     'create_queue',
   ])
-  const failure = appworldInstructionScopeFailure(blocked!)
-  assert.equal(failure.code, 'INSTRUCTION_SCOPE_GATE')
-  assert.match(failure.message, /INSTRUCTION_SCOPE_GATE/)
-  assert.match(failure.message, /did not ask/)
-  assert.match(failure.message, /create_playlist/)
-  assert.match(failure.message, /add_song_to_playlist/)
-  assert.match(failure.message, /add_to_queue/)
-  assert.deepEqual(failure.details.blockedOperations, blocked?.blockedOperations)
 })
 
 test('an authorized play call, login, documentation, and complete_task stay allowed', () => {
@@ -466,18 +457,22 @@ test('negated export and terminate wording does not authorize those operations',
   })?.blockedOperations, ['create_file'])
 })
 
-test('the prewrite boundary gates direct and workflow calls before dispatch', () => {
+test('appworld execution is dispatched without an instruction-scope or semantic-prewrite rejection', () => {
   const source = fs.readFileSync(new URL('../src/core/runtime-loop.ts', import.meta.url), 'utf8')
   const executeStart = source.indexOf('private async executeToolStep')
   const resolve = source.indexOf('resolveWorkflowValue(definition.arguments', executeStart)
-  const gate = source.indexOf('evaluateInstructionScope({', executeStart)
   const dispatch = source.indexOf('this.toolDispatcher.dispatch', executeStart)
   assert.ok(executeStart > 0)
   assert.ok(resolve > executeStart)
-  assert.ok(gate > resolve)
-  assert.ok(dispatch > gate)
+  assert.ok(dispatch > resolve)
+  assert.equal(source.includes('INSTRUCTION_SCOPE_GATE'), false)
+  assert.equal(source.includes('SEMANTIC_PREWRITE_GATE'), false)
+  assert.equal(source.includes('evaluateInstructionScope'), false)
+  assert.equal(source.includes('instructionScopeFailure'), false)
+  assert.equal(source.includes('repeatedPrewriteHalt'), false)
+  assert.equal(source.includes('semanticPrewriteRepeats'), false)
+  assert.equal(source.includes('stop_repeated_semantic_prewrite'), false)
   assert.match(source, /userInstruction: this\.childExecution \? \(this\.childExecution\.userInstruction \?\? ''\) : this\.taskControl\.goal/)
-  assert.match(source, /instructionScopeFailure\(instructionScope\)/)
   assert.equal(source.slice(executeStart, dispatch).includes("request.name === 'appworld_execute'\n      ?"), false)
 })
 

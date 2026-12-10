@@ -1,11 +1,15 @@
 import { appworldMutationOperations } from '#core/runtime-semantic-ledger'
 
 /**
- * Production instruction-scope gate.
+ * Classifies whether a write matches the user instruction.
  * The allowed text is the user instruction stored on the run, or the parent
  * instruction passed into a child. A model plan cannot widen it.
  *
- * The gate blocks improvisation, not an instructed change. Creating, adding,
+ * The runtime does not reject a tool call from this classification. An
+ * appworld_execute call is dispatched even when blocked operations are reported.
+ * The skill prompt still asks the model to compare the instruction with the code.
+ *
+ * The classifier describes improvisation, not an instructed change. Creating, adding,
  * appending, or merging new content is blocked unless the instruction asks for
  * that new content, including when the model is only trying to satisfy a lookup
  * or a constraint. Sending, updating, deleting, and playing an existing resource
@@ -143,25 +147,8 @@ export function instructionScopeBlock(input: {
   return { blockedOperations }
 }
 
-export function instructionScopeFailure(block: InstructionScopeBlock): {
-  code: 'INSTRUCTION_SCOPE_GATE'
-  message: string
-  details: { blockedOperations: string[] }
-} {
-  const names = block.blockedOperations.join(', ')
-  return {
-    code: 'INSTRUCTION_SCOPE_GATE',
-    message: `INSTRUCTION_SCOPE_GATE: The task instruction did not ask for these new-content operations: ${names}. Use an already-existing match instead of creating or adding content.`,
-    details: { blockedOperations: [...block.blockedOperations] },
-  }
-}
-
 export function appworldInstructionScopeBlock(instruction: string, args: unknown): InstructionScopeBlock | undefined {
   return instructionScopeBlock({ instruction, toolName: 'appworld_execute', args, sideEffects: 'external' })
-}
-
-export function appworldInstructionScopeFailure(block: InstructionScopeBlock): ReturnType<typeof instructionScopeFailure> {
-  return instructionScopeFailure(block)
 }
 
 function resourceOperations(toolName: string, args: unknown): string[] {

@@ -208,17 +208,6 @@ export function appworldExecutableCode(value: unknown): string {
   return ''
 }
 
-/** Same blocked call, ignoring comments and spacing, plus the literals that gate rejected. */
-export function semanticPrewriteRepeatKey(code: string, literals: readonly string[]): string {
-  const normalized = code.replace(/#[^\n]*/g, ' ').replace(/\s+/g, ' ').trim()
-  return `${normalized}\n${[...literals].sort().join('\n')}`
-}
-
-export function semanticPrewriteGateMessage(literals: readonly string[]): string {
-  if (literals.length === 0) return 'AppWorld mutation requires a preceding observation or an explicit target reference.'
-  return `SEMANTIC_PREWRITE_GATE: blocked unobserved literal write targets: ${literals.join(', ')}. A literal is a write target only when a mutation API receives it. A login username is not a write target.`
-}
-
 /**
  * A write target is a literal passed into a mutation API as an identity argument.
  * An assignment used only as a login username is not a write target.

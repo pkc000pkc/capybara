@@ -239,9 +239,9 @@ import { RuntimeActivityState } from '#core/runtime-activity-state'
 import { assetWriteAudit, assertAssetWriteAllowed } from '#core/asset-write-policy'
 import { ContextHistory, isSuccessfulControlReceipt, type ContextHistoryMessage, type ContextHistoryState } from '#core/context-history'
 import { extractRuntimeEntitySnapshots } from '#core/runtime-entity-snapshot'
-import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult, appworldExecutableCode, appworldUnknownLiteralWriteTargets, semanticPrewriteGateMessage, semanticPrewriteRepeatKey } from '#core/runtime-semantic-ledger'
+import { createRuntimeSemanticState, createSideEffectIntent, delegationRecommendation, semanticObservationWithSnapshots, replaceSemanticObservation, semanticRuntimeProjection, updateSideEffectResult } from '#core/runtime-semantic-ledger'
 import { withNormalizedAppworldAnswer } from '#core/answer-normalization'
-import { instructionScopeBlock as evaluateInstructionScope, instructionScopeFailure, selectAppworldTaskInstruction } from '#core/instruction-scope'
+import { selectAppworldTaskInstruction } from '#core/instruction-scope'
 import { ARTIFACT_SOURCE_REFERENCE_DIAGNOSTIC, coveredFileArtifacts, createFileEvidenceResolver, isPagingInputDiagnostic,
   isVerifiedActiveRecallCopy, isVerifiedFileArtifactPage, projectFileHistory, publishedFileArtifactId, publishedFileReadLine,
   readVerifiedFileArtifact, verifiedFilePageOrigin, visibleFileBatch } from '#core/context-file-projection'
@@ -700,9 +700,6 @@ export class RuntimeLoop extends Loop {
     count: number
     code: string
   }>()
-  /** Same prewrite-blocked code, counted so the next model call is not spent retrying it. */
-  private readonly semanticPrewriteRepeats = new Map<string, number>()
-  private repeatedPrewriteHalt?: { message: string; details: JsonObject }
   private workflowDefinitions = new Map<string, GeneratedWorkflowDefinition>()
   private workflowData = new Map<string, WorkflowExecutionData>()
   private toolRound = 0
@@ -3035,8 +3032,6 @@ export class RuntimeLoop extends Loop {
     this.pendingToolCalls.clear()
     this.pendingWorkflowCalls.clear()
     this.repeatedToolFailures.clear()
-    this.semanticPrewriteRepeats.clear()
-    this.repeatedPrewriteHalt = undefined
     this.workflowDefinitions.clear()
     this.workflowData.clear()
     this.workflowRevision += 1
@@ -5552,11 +5547,6 @@ export class RuntimeLoop extends Loop {
     correlationId: string,
     generation: number,
   ): Promise<void> {
-    if (this.repeatedPrewriteHalt) {
-      const halt = this.repeatedPrewriteHalt
-      this.repeatedPrewriteHalt = undefined
-      throw new RuntimeStageError('tool_dispatch', 'REPEATED_TOOL_FAILURE', halt.message, false, halt.details)
-    }
     this.reconcileChildAssignments()
     if (this.taskControl.branchBlocks?.length) {
       this.waits = this.getWaitStore().expire(this.waitBinding())
@@ -7000,56 +6990,7 @@ export class RuntimeLoop extends Loop {
     if (!recordedMcp && !recordedWorkflowForm) this.validatePendingCapabilities(pendingRequest)
     this.childExecution?.assertAuthority()
     let result: ToolCallResult
-    const instructionScope = evaluateInstructionScope({
-      instruction: this.appworldTaskInstruction(),
-      toolName: request.name,
-      args: request.arguments,
-      sideEffects: projectTool?.sideEffects ?? internalTool?.sideEffects ?? 'none',
-    })
-    const semanticPrewriteBlocked = semanticSideEffect?.intent.validation === 'insufficient_evidence'
-      && request.name === 'appworld_execute'
-      && semanticSideEffect.intent.mutationOperations.length > 0
-    if (instructionScope) {
-      const failure = instructionScopeFailure(instructionScope)
-      result = {
-        id: request.id,
-        name: request.name,
-        ok: false,
-        error: failure,
-        startedAt,
-        completedAt: now(),
-        durationMs: 0,
-      }
-    } else if (semanticPrewriteBlocked) {
-      const knownEntityIds = this.semanticState.observations.flatMap(observation => observation.entitySnapshots.map(snapshot => snapshot.entityId))
-      const blockedLiterals = appworldUnknownLiteralWriteTargets(request.arguments, knownEntityIds)
-      const repeatCount = this.noteSemanticPrewriteRepeat(appworldExecutableCode(request.arguments), blockedLiterals)
-      if (repeatCount >= 2) {
-        this.repeatedPrewriteHalt = {
-          message: blockedLiterals.length > 0
-            ? `SEMANTIC_PREWRITE_GATE blocked the same code again. Blocked literal write targets: ${blockedLiterals.join(', ')}. Automatic retry stopped.`
-            : 'SEMANTIC_PREWRITE_GATE blocked the same code again. Automatic retry stopped.',
-          details: { blockedLiterals, policy: 'stop_repeated_semantic_prewrite', count: repeatCount },
-        }
-      }
-      result = {
-        id: request.id,
-        name: request.name,
-        ok: false,
-        error: {
-          code: 'SEMANTIC_PREWRITE_GATE',
-          message: semanticPrewriteGateMessage(blockedLiterals),
-          details: {
-            semanticIntentId: semanticSideEffect.intent.id,
-            mutationOperations: semanticSideEffect.intent.mutationOperations,
-            blockedLiterals,
-          },
-        },
-        startedAt,
-        completedAt: now(),
-        durationMs: 0,
-      }
-    } else if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
+    if (recordedWorkflowForm && recordedMcp?.source.outcome !== 'succeeded') {
       result = { id: request.id, name: request.name, ok: false, source: recordedMcp?.source, startedAt, completedAt: now(), durationMs: 0,
         error: { code: 'MCP_INPUT_REQUIRED', message: 'The original Workflow input record was recovered', details: { requestId: recordedWorkflowForm.id } } }
     } else if (recordedMcp) {
@@ -7326,7 +7267,7 @@ export class RuntimeLoop extends Loop {
     this.publishRenderedMessages(correlationId)
     this.pendingToolCalls.delete(step.id)
     this.updateRuntimeStatus({ queueDepth: this.pendingToolCalls.size }, correlationId)
-    if (!result.ok && repeatedFailureCount >= 2 && result.error?.code !== 'SEMANTIC_PREWRITE_GATE') {
+    if (!result.ok && repeatedFailureCount >= 2) {
       step.detail = {
         ...(step.detail ?? {}),
         repeatGuard: {
@@ -7379,13 +7320,6 @@ export class RuntimeLoop extends Loop {
     const parent = plan.nodes.find(item => item.id === sourceId)
     this.updateWorkflowNode(planId, sourceId, { status: 'completed', outputArtifactId: aggregate.id, completedAt,
       durationMs: parent?.startedAt ? Math.max(0, Date.parse(completedAt) - Date.parse(parent.startedAt)) : undefined }, correlationId)
-  }
-
-  private noteSemanticPrewriteRepeat(code: string, literals: readonly string[]): number {
-    const key = semanticPrewriteRepeatKey(code, literals)
-    const count = (this.semanticPrewriteRepeats.get(key) ?? 0) + 1
-    this.semanticPrewriteRepeats.set(key, count)
-    return count
   }
 
   private toolActionSignature(request: ToolCallRequest): string {

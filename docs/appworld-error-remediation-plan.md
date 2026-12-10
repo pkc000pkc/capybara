@@ -515,13 +515,13 @@ Runtime Prompt 增加：
 
 - 工具结果保留原始 artifact，并从 `{ ok, result }` 包装中提取稳定实体快照。
 - 每个可观察结果生成带来源 artifact、哈希和时间的语义观察，并自动形成有证据来源的派生实体集合。
-- 有副作用的调用生成 `SideEffectIntent` 和 `VerificationPlan`。AppWorld 在缺少先前观察或目标引用时进入写入前门禁。
+- 有副作用的调用生成 `SideEffectIntent` 和 `VerificationPlan`。AppWorld 在缺少先前观察或目标引用时把验证标成证据不足，但不再因此拒绝派发。
 - AppWorld runner 返回 `actionLedger`，记录代码哈希、读写操作、目标引用、变更数量和完成探针。RuntimeLoop 将它绑定到副作用意图和完成验证中。
 - AppWorld 有副作用调用的完成门禁要求 `completed` 探针通过。只读调用由 `actionLedger.mutationCount === 0` 标记为已验证，不阻塞任务完成。
 - 语义账本进入快照、checkpoint、导出状态和恢复状态，并以有界投影进入 Runtime Prompt。父代理的语义投影限制为 1400 字符，子代理沿用自身的任务与证据上下文，不额外注入语义账本投影，超过父代理限制时降级为计数、稳定 ID 和证据引用，原始结果仍通过 artifact 回读。
 - `delegationRecommendation` 根据活动任务、跨应用观察和预计工具轮次进入运行时投影，继续由现有 A2A 权限和父代理审核机制执行。
 - 实体快照保留稳定 ID、规范 ID、别名、关系引用、来源 artifact、哈希、置信度和候选状态。跨应用的语义身份冲突仍保留给模型和证据审核，不由确定性索引擅自合并。
-- AppWorld 写入前门禁检查代码中的字面目标引用是否存在于当前运行已观察到的实体 ID 集合。缺少观察证据或出现未知字面目标时返回 `SEMANTIC_PREWRITE_GATE`，不会调用外部执行端。
+- AppWorld 写入前证据仍记录在语义账本里：字面写入目标是否出现在已观察到的实体 ID 中。后来的决定删除了据此返回 `SEMANTIC_PREWRITE_GATE`、不调用外部执行端的执行拦截；缺少观察证据或出现未知字面目标时，调用仍会派发并执行。
 - 失败的副作用验证计划会把语义事务阶段置为 `needs_reconcile`，不会因为没有 pending 计划而误报为 `verified`。
 - `OperationBundle` 会在观察、派生、准备、执行、验证、失败 reconcile 和完成阶段累计输入快照、派生集、意图、验证计划、artifact 与 receipt 引用，并随 RuntimeLoop 快照、checkpoint 和恢复状态持久化。
 
@@ -533,7 +533,7 @@ Runtime Prompt 增加：
 
 - 原始工具结果、结构化观察、实体快照、派生集合和证据来源会一起保存，并可随 RuntimeLoop 状态恢复。
 - AppWorld runner 会返回确定性的 `actionLedger`，RuntimeLoop 会保存并用于写入后验证。
-- AppWorld 有副作用调用具备写入前证据门禁和写入后完成门禁，读取调用不会被错误地要求完成探针。
+- AppWorld 有副作用调用仍做写入后完成核对。写入前的证据不足不再拦截派发。读取调用不会被错误地要求完成探针。
 - 语义投影有运行时字符上限，压缩不会删除原始 artifact 或快照中的完整数据。
 - 失败验证会进入 `needs_reconcile`，完成判断不会越过该状态。
 - `OperationBundle` 的引用集合和阶段会随观察、写入结果和完成门禁同步更新，恢复后可继续核对同一事务。
