@@ -97,11 +97,15 @@ test('the rendered AppWorld project prompt drops the manuals and keeps one compa
       active: [{ name: 'solve-appworld-tasks', instructions: skill, references: [] }],
     },
   })
+  const projectExperience = map.appworld_project_experience ?? ''
+  const runExperience = map.appworld_run_experience ?? ''
+  assert.ok(projectExperience.length > 1000)
+  assert.ok(runExperience.length > 1000)
   assert.equal(project.includes('Hook authoring protocol'), false)
   assert.equal(project.includes('approved AppWorld experience'), false)
   assert.equal(project.includes('replay-verified run experience'), false)
-  assert.equal(project.includes(map.appworld_project_experience), false)
-  assert.equal(project.includes(map.appworld_run_experience), false)
+  assert.equal(project.includes(projectExperience), false)
+  assert.equal(project.includes(runExperience), false)
   assert.equal(project.split('## Compare the instruction with the code before mutating').length, 2)
   assert.match(project, /\{"status":"completed","content":/)
   assert.match(project, /appworld_execute/)
