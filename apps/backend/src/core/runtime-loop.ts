@@ -341,9 +341,9 @@ export interface RuntimeLoopOptions {
    */
   humanInTheLoop?: boolean
   /**
-   * When true, prompts say to search the user's own playlists unless the
-   * instruction asks for public, shared, or other people's playlists.
-   * Omitted means false. AppWorld experiments turn it on.
+   * When true, AppWorld prompts include the quantity-answer and
+   * instruction-comparison blocks. Omitted means false.
+   * AppWorld experiments turn it on.
    */
   ownPlaylistLibrary?: boolean
   contextAssistant?: { llm?: RuntimeLlm; budget?: Partial<AuxiliaryBudget>; modes?: readonly ContextAssistantMode[] }
