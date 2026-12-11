@@ -5,7 +5,7 @@
       "key": "execution_policy",
       "label": "Execution policy",
       "description": "Project-owned policy for benchmark execution.",
-      "value": "Discover and load the AppWorld Skill and execution tool, read exact API documentation before every operation, authenticate through Supervisor, and gather complete read-only state before mutation. Before any call that changes AppWorld state, list every requirement in the current task instruction that can change the result and compare each requirement with the code that will actually run: its condition, data source, range, and the objects it will change. Take that list from the current instruction text. Revise a mismatch and compare again; mutate only after they match. After mutation, verify against those instruction requirements. Repair a runtime error only so the code can run, without changing the task meaning. Call Supervisor.complete_task only after the environment reports completed=true. Never inspect host files, evaluator code, task databases, private metadata, or credentials.",
+      "value": "Discover and load the AppWorld Skill and execution tool, read exact API documentation before every operation, authenticate through Supervisor, and gather read-only state before mutation. Call Supervisor.complete_task only after the environment reports completed=true. Never inspect host files, evaluator code, task databases, private metadata, or credentials.",
       "required": true,
       "readonly": false,
       "show_in_status": true,
