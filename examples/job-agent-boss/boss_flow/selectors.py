@@ -22,8 +22,10 @@ MESSAGE_TEXT = ".message-content .text"
 
 # Composer — several generations of the SPA; try in order
 COMPOSER_CANDIDATES = [
-    "div.chat-input",
     "#chat-input",
+    "div#chat-input[contenteditable='true']",
+    "div.chat-input[contenteditable='true']",
+    "div.chat-input",
     "div.chat-input textarea",
     "textarea.chat-input",
     "div[contenteditable='true'].chat-input",

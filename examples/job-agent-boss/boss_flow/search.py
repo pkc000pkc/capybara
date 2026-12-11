@@ -23,8 +23,21 @@ async def search_jobs(
     page_size: int = 15,
 ) -> StepResult:
     target = f"{S.JOBS_URL}?query={quote(query)}&city={city}"
-    await page.goto(target, wait_until="domcontentloaded")
-    await page.wait_for_timeout(2500)
+    # The keyword search API works from any zhipin.com page, including the homepage.
+    # A direct navigation to the jobs page is sometimes interrupted and bounced home,
+    # so stay put when this tab is already on BOSS.
+    if "zhipin.com" not in (page.url or ""):
+        try:
+            await page.goto(target, wait_until="domcontentloaded")
+        except Exception:
+            if "zhipin.com" not in (page.url or ""):
+                raise
+    elif "/web/geek/jobs" not in (page.url or ""):
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+    await page.wait_for_timeout(1200)
     guard = await diagnose_page(page)
     if guard["blocked"]:
         return StepResult(step="search", ok=False, detail={"guard": guard}, blocker="login_or_security_check")
@@ -48,8 +61,8 @@ async def search_jobs(
         scale: ''
       });
       const urls = [
-        '/wapi/zpgeek/pc/recommend/job/list.json?' + params.toString(),
         '/wapi/zpgeek/search/joblist.json?' + params.toString(),
+        '/wapi/zpgeek/pc/recommend/job/list.json?' + params.toString(),
       ];
       const attempts = [];
       for (const url of urls) {

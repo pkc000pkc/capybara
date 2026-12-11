@@ -252,6 +252,15 @@ def start_edge_copied_profile_debugging(
     raise TimeoutError(f"cdp_not_ready:{last}")
 
 
+def pick_zhipin_page(context: BrowserContext) -> Page | None:
+    """Prefer an existing BOSS tab. Edge often leaves a new-tab page first."""
+    pages = list(context.pages)
+    for page in pages:
+        if "zhipin.com" in (page.url or ""):
+            return page
+    return pages[0] if pages else None
+
+
 async def connect_cdp(endpoint: str = "http://127.0.0.1:9222") -> Session:
     pw = await async_playwright().start()
     browser = await pw.chromium.connect_over_cdp(endpoint)
@@ -259,7 +268,9 @@ async def connect_cdp(endpoint: str = "http://127.0.0.1:9222") -> Session:
         context = browser.contexts[0]
     else:
         context = await browser.new_context()
-    page = context.pages[0] if context.pages else await context.new_page()
+    page = pick_zhipin_page(context)
+    if page is None:
+        page = await context.new_page()
     return Session(playwright=pw, browser=browser, context=context, page=page, mode="connect", endpoint=endpoint)
 
 
@@ -270,7 +281,9 @@ async def connect_profile_cdp(endpoint: str, child_proc: subprocess.Popen, meta:
         context = browser.contexts[0]
     else:
         context = await browser.new_context()
-    page = context.pages[0] if context.pages else await context.new_page()
+    page = pick_zhipin_page(context)
+    if page is None:
+        page = await context.new_page()
     return Session(
         playwright=pw,
         browser=browser,

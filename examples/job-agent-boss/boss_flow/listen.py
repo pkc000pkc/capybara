@@ -6,13 +6,14 @@ from playwright.async_api import Page
 
 from . import selectors as S
 from .models import ConversationSummary, StepResult
+from .chat_page import open_chat, open_first_conversation
 from .page_guards import diagnose_page
 
 
 async def listen_messages(page: Page, *, open_first: bool = True, history_limit: int = 20) -> StepResult:
-    await page.goto(S.CHAT_URL, wait_until="domcontentloaded")
-    await page.wait_for_timeout(3000)
+    chat_nav = await open_chat(page)
     guard = await diagnose_page(page)
+    guard["chat_nav"] = chat_nav
     if guard["blocked"]:
         return StepResult(step="listen", ok=False, detail={"guard": guard}, blocker="login_or_security_check")
 
@@ -41,8 +42,8 @@ async def listen_messages(page: Page, *, open_first: bool = True, history_limit:
     messages = []
     boss_id = None
     if open_first and conversations:
-        await page.locator(S.FRIEND_CONTENT).nth(0).click()
-        await page.wait_for_timeout(2000)
+        await open_first_conversation(page)
+        await page.wait_for_timeout(800)
         messages = await page.evaluate(
             """
             () => Array.from(document.querySelectorAll('.message-item')).map((el) => ({

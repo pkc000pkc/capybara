@@ -7,6 +7,7 @@ from playwright.async_api import Page
 from . import selectors as S
 from .llm_hooks import DraftMessage, MessageDrafter, PlaceholderDrafter
 from .models import JobCard, PreparedMessage, StepResult
+from .chat_page import open_chat, open_first_conversation
 from .page_guards import diagnose_page
 
 
@@ -41,22 +42,15 @@ async def prepare_message(
     draft: DraftMessage = drafter.draft(job_dict)
 
     # Prefer existing chat page; else open chat hub.
-    await page.goto(S.CHAT_URL, wait_until="domcontentloaded")
-    await page.wait_for_timeout(2500)
+    chat_nav = await open_chat(page)
     guard = await diagnose_page(page)
     if guard["blocked"]:
-        return StepResult(step="prepare_message", ok=False, detail={"guard": guard, "draft_source": draft.source}, blocker="login_or_security_check")
+        return StepResult(step="prepare_message", ok=False, detail={"guard": guard, "draft_source": draft.source, "chat_nav": chat_nav}, blocker="login_or_security_check")
 
-    notes: list[str] = []
-    # Open first conversation if list present
-    friends = page.locator(S.FRIEND_CONTENT)
-    friend_count = await friends.count()
-    notes.append(f"friend_content_count={friend_count}")
-    if friend_count > 0:
-        await friends.nth(0).click()
-        await page.wait_for_timeout(1500)
-    else:
-        notes.append("no_conversation_list_yet")
+    notes: list[str] = list(chat_nav.get("notes") or [])
+    opened = await open_first_conversation(page)
+    friend_count = int(opened.get("friend_count") or 0)
+    notes.extend(opened.get("notes") or [])
 
     sel_composer, composer = await _find_first(page, S.COMPOSER_CANDIDATES)
     sel_send, send_btn = await _find_first(page, S.SEND_BUTTON_CANDIDATES)
@@ -66,17 +60,24 @@ async def prepare_message(
     filled = False
     if composer is not None:
         try:
-            await composer.click()
-            # Fill without pressing Enter
-            tag = await composer.evaluate("el => el.tagName.toLowerCase()")
-            if tag == "textarea" or tag == "input":
-                await composer.fill(draft.text)
-            else:
-                await composer.evaluate(
-                    "(el, text) => { el.focus(); el.textContent = text; el.dispatchEvent(new InputEvent('input', {bubbles:true})); }",
-                    draft.text,
-                )
-            filled = True
+            # Fill without clicking and without pressing Enter. A wrapper node or a
+            # bounce back to the homepage can make click() time out.
+            filled = bool(await composer.evaluate(
+                """(el, text) => {
+                  const target = el.id === 'chat-input' ? el : (el.querySelector('#chat-input') || el);
+                  target.focus();
+                  if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+                    target.value = text;
+                  } else {
+                    target.textContent = text;
+                  }
+                  target.dispatchEvent(new InputEvent('input', {bubbles: true}));
+                  const now = (target.value || target.textContent || '').trim();
+                  return now.length > 0;
+                }""",
+                draft.text,
+            ))
+            notes.append("filled_via_dom" if filled else "fill_dom_empty")
         except Exception as exc:  # noqa: BLE001
             notes.append(f"fill_error:{type(exc).__name__}")
 
