@@ -21,39 +21,15 @@ def _edge_user_data() -> Path:
 
 
 def probe_edge_cookies_hosts_only() -> dict:
-    """Copy Edge Cookies DB and list zhipin host_key / names only — never values."""
+    """List zhipin host_key / names only — never values."""
     src = _edge_user_data() / "Default" / "Network" / "Cookies"
     if not src.exists():
         return {"ok": False, "error": "cookies_db_missing", "path": str(src)}
-    dst_dir = Path(tempfile.gettempdir()) / "boss-edge-probe"
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / "Cookies.copy"
-    con = None
     try:
-        # Edge often locks Cookies; prefer immutable URI read, then shared copy fallbacks.
-        try:
-            con = sqlite3.connect(f"file:{src.as_posix()}?immutable=1", uri=True)
-            con.execute("select 1 from cookies limit 1").fetchone()
-        except Exception:
-            if con:
-                con.close()
-            try:
-                import subprocess
-                ps = (
-                    "$in=[System.IO.File]::Open('%s',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::ReadWrite);"
-                    "try{$out=[System.IO.File]::Create('%s');try{$in.CopyTo($out)}finally{$out.Close()}}finally{$in.Close()}"
-                ) % (str(src).replace("'", "''"), str(dst).replace("'", "''"))
-                subprocess.check_call(["powershell", "-NoProfile", "-Command", ps])
-                con = sqlite3.connect(str(dst))
-            except Exception:
-                shutil.copy2(src, dst)
-                con = sqlite3.connect(str(dst))
-        rows = con.execute(
-            "select host_key, name from cookies where host_key like '%zhipin%' order by host_key, name"
-        ).fetchall()
-    finally:
-        if con is not None:
-            con.close()
+        from .cookie_db import query_host_names
+        rows = query_host_names(src)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": type(exc).__name__, "message": str(exc)[:240], "path": str(src)}
     hosts = sorted({r[0] for r in rows})
     names = sorted({r[1] for r in rows})
     sessionish = [
@@ -69,6 +45,7 @@ def probe_edge_cookies_hosts_only() -> dict:
         "sessionish_names": sessionish,
         "cookies_mtime": src.stat().st_mtime,
     }
+
 
 
 def probe_local() -> dict:
