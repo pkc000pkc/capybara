@@ -17,6 +17,20 @@ from pathlib import Path
 from typing import Any
 
 
+def _copy_sqlite_even_if_locked(src: Path, dst: Path) -> None:
+    """Best-effort copy of Chromium Cookies while Edge holds a lock (Windows)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import subprocess
+        ps = (
+            "$in=[System.IO.File]::Open('%s',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::ReadWrite);"
+            "try{$out=[System.IO.File]::Create('%s');try{$in.CopyTo($out)}finally{$out.Close()}}finally{$in.Close()}"
+        ) % (str(src).replace("'", "''"), str(dst).replace("'", "''"))
+        subprocess.check_call(["powershell", "-NoProfile", "-Command", ps])
+        return
+    shutil.copy2(src, dst)
+
+
 def _user_data() -> Path:
     local = os.environ.get("LOCALAPPDATA") or ""
     return Path(local) / "Microsoft" / "Edge" / "User Data"
@@ -69,14 +83,31 @@ def load_zhipin_cookies_for_playwright() -> tuple[list[dict[str, Any]], dict[str
     tmp = Path(tempfile.mkdtemp(prefix="boss-cookie-bridge-"))
     try:
         dst = tmp / "Cookies"
-        shutil.copy2(cookie_db, dst)
         key = _decrypt_key(local_state)
-        con = sqlite3.connect(str(dst))
-        rows = con.execute(
-            "select host_key, name, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite "
-            "from cookies where host_key like '%zhipin%'"
-        ).fetchall()
-        con.close()
+        con = None
+        rows = []
+        try:
+            con = sqlite3.connect(f"file:{cookie_db.as_posix()}?immutable=1", uri=True)
+            rows = con.execute(
+                "select host_key, name, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite "
+                "from cookies where host_key like '%zhipin%'"
+            ).fetchall()
+        except Exception:
+            if con:
+                con.close()
+            # Fallbacks when immutable open fails
+            try:
+                _copy_sqlite_even_if_locked(cookie_db, dst)
+            except Exception:
+                shutil.copy2(cookie_db, dst)
+            con = sqlite3.connect(str(dst))
+            rows = con.execute(
+                "select host_key, name, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite "
+                "from cookies where host_key like '%zhipin%'"
+            ).fetchall()
+        finally:
+            if con is not None:
+                con.close()
 
         out: list[dict[str, Any]] = []
         skipped = 0
