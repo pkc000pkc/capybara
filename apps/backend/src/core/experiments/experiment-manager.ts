@@ -603,7 +603,7 @@ export class ExperimentManager {
     }
     // Headless experiments, including AppWorld, have nobody to answer a question.
     // Keep human questions off so a benchmark cannot wait at awaiting_user until timeout.
-    // The own-playlist hint stays off unless this project is AppWorld.
+    // Quantity-answer and instruction-comparison hints stay off unless this project is AppWorld.
     const loop = new RuntimeLoop({
       ...this.runtimeLoopOptions,
       humanInTheLoop: false,

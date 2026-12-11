@@ -10,7 +10,7 @@ import { constitutionPrompt, renderV2Prompt, V2_CONSTITUTION_PROMPT } from '#cor
 import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding } from '#protocol/runtime-protocol'
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
-const hint = /search only the user's own playlists/
+const playlistDefault = /search only the user's own playlists|user's own library is the range|Playlists stay in the user's own library|Own playlists limits the search/
 const quantityHint = /submit only the value the instruction asks for/
 const comparisonHint = /list every requirement in the current task instruction that can change the result/
 
@@ -88,17 +88,17 @@ function firstPrompt(options: Partial<RuntimeLoopOptions> = {}): Promise<string>
   })
 }
 
-test('the own-playlist hint stays out of prompts unless the runtime flag is on', async () => {
-  assert.doesNotMatch(renderV2Prompt('runtime', runtimeData), hint)
-  assert.match(renderV2Prompt('runtime', runtimeData, { showOwnPlaylistLibrary: true }), hint)
-  assert.doesNotMatch(renderV2Prompt('child-agent', childData), hint)
-  assert.match(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), hint)
-  assert.doesNotMatch(V2_CONSTITUTION_PROMPT, hint)
-  assert.match(constitutionPrompt(true), hint)
+test('the playlist default stays out of prompts even when the AppWorld flag is on', async () => {
+  assert.doesNotMatch(renderV2Prompt('runtime', runtimeData), playlistDefault)
+  assert.doesNotMatch(renderV2Prompt('runtime', runtimeData, { showOwnPlaylistLibrary: true }), playlistDefault)
+  assert.doesNotMatch(renderV2Prompt('child-agent', childData), playlistDefault)
+  assert.doesNotMatch(renderV2Prompt('child-agent', childData, { showOwnPlaylistLibrary: true }), playlistDefault)
+  assert.doesNotMatch(V2_CONSTITUTION_PROMPT, playlistDefault)
+  assert.doesNotMatch(constitutionPrompt(true), playlistDefault)
   const withoutAppWorld = await firstPrompt()
   const withAppWorld = await firstPrompt({ ownPlaylistLibrary: true })
-  assert.doesNotMatch(withoutAppWorld, hint)
-  assert.match(withAppWorld, hint)
+  assert.doesNotMatch(withoutAppWorld, playlistDefault)
+  assert.doesNotMatch(withAppWorld, playlistDefault)
   assert.doesNotMatch(withoutAppWorld, comparisonHint)
   assert.match(withAppWorld, comparisonHint)
   assert.doesNotMatch(withAppWorld, /capybara:instruction-comparison/)
@@ -125,7 +125,7 @@ test('the quantity-answer hint uses the same AppWorld switch as the playlist hin
   assert.match(workflow, quantityHint)
 })
 
-test('only an AppWorld project turns the own-playlist hint on', () => {
+test('only an AppWorld project turns the AppWorld instruction hints on', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-playlist-project-'))
   try {
     assert.equal(isAppWorldProject(root), false)
@@ -146,5 +146,5 @@ test('only an AppWorld project turns the own-playlist hint on', () => {
   assert.ok(humanOff > executeStart)
   assert.ok(hintOn > humanOff)
   const skill = fs.readFileSync(new URL('../../../examples/appworld/skills/solve-appworld-tasks/SKILL.md', import.meta.url), 'utf8')
-  assert.match(skill, hint)
+  assert.doesNotMatch(skill, playlistDefault)
 })

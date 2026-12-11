@@ -534,7 +534,9 @@ test('AppWorld guidance compares the current instruction with the code before mu
   for (const text of [skill, workflow, main, harness, toolHarness, runtime, constitution, child, policy]) {
     assert.match(text, comparison)
   }
-  assert.match(skill, /search only the user's own playlists/)
+  assert.doesNotMatch(skill, /search only the user's own playlists/)
+  assert.doesNotMatch(skill, /Own playlists limits the search/)
+  assert.doesNotMatch(extractor, /Playlists stay in the user's own library/)
   assert.match(skill, /Distinguish looking up from acting/)
   assert.match(skill, /Quote: the instruction sentence/)
   assert.match(skill, /not from code comments/)
@@ -548,6 +550,9 @@ test('AppWorld guidance compares the current instruction with the code before mu
   assert.doesNotThrow(() => compileHookSource(correction, 'training-correction.ts'))
 
   const removed = [
+    "search only the user's own playlists",
+    "the user's own library is the range",
+    'When Own playlists limits the search',
     'liked-song set or downloaded-song set',
     'liked-album set or whose complete song set',
     'Search Simple Note for the relevant dinner context',
