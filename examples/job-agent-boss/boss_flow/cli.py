@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--launch", action="store_true", help="Launch a fresh Edge (no existing login)")
     p_run.add_argument("--require-cdp", action="store_true", help="Do not fall back to cookie bridge")
     p_run.add_argument("--query", default="Java")
-    p_run.add_argument("--city", default="101010100")
+    p_run.add_argument("--city", default="101280100")
     p_run.add_argument("--out-dir", default=".")
     p_run.add_argument("--dry-run", action="store_true", default=True)
     p_run.add_argument("--no-dry-run", action="store_true", help="Rejected: send remains disabled")

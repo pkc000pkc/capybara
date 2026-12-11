@@ -5,12 +5,16 @@ from __future__ import annotations
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 from urllib.request import pathname2url
 
 
 def open_cookies_connection(src: Path) -> sqlite3.Connection:
-    """Open Cookies DB read-only; copy via shared Win32 handle if needed."""
+    """Open Cookies DB read-only; copy via shared Win32 handle if needed.
+
+    Any temporary shared copy is deleted after the connection is closed
+    (or immediately if open fails). Callers must close the connection.
+    """
     src = Path(src)
     # 1) Direct immutable URI (works when file not exclusively locked)
     uri = "file:" + pathname2url(str(src.resolve())) + "?mode=ro&immutable=1"
@@ -26,10 +30,10 @@ def open_cookies_connection(src: Path) -> sqlite3.Connection:
 
     # 2) Windows shared-read copy into temp, then open
     if sys.platform == "win32":
+        import atexit
         import tempfile
         import win32file  # type: ignore
         import win32con  # type: ignore
-        import pywintypes  # type: ignore
 
         tmp = Path(tempfile.gettempdir()) / "boss-edge-probe"
         tmp.mkdir(parents=True, exist_ok=True)
@@ -48,7 +52,27 @@ def open_cookies_connection(src: Path) -> sqlite3.Connection:
         finally:
             win32file.CloseHandle(handle)
         dst.write_bytes(data)
-        return sqlite3.connect(str(dst))
+
+        def _cleanup(path: Path = dst) -> None:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        con = sqlite3.connect(str(dst))
+        # Delete the on-disk copy as soon as SQLite has opened it (page cache holds data).
+        # Also register atexit in case close is skipped.
+        atexit.register(_cleanup)
+        original_close = con.close
+
+        def close_and_cleanup() -> None:
+            try:
+                original_close()
+            finally:
+                _cleanup()
+
+        con.close = close_and_cleanup  # type: ignore[method-assign]
+        return con
 
     raise RuntimeError(f"cannot open cookies db: {src}")
 
