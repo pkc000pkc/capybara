@@ -32,13 +32,17 @@ def _decrypt_key(local_state_path: Path) -> bytes:
 def _decrypt_value(key: bytes, encrypted_value: bytes) -> str | None:
     if not encrypted_value:
         return None
-    if encrypted_value[:3] in (b"v10", b"v20"):
+    prefix = encrypted_value[:3]
+    if prefix in (b"v10", b"v20"):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         nonce = encrypted_value[3:15]
         ciphertext = encrypted_value[15:]
         try:
             plain = AESGCM(key).decrypt(nonce, ciphertext, None)
+            # v20 plaintext is often SHA256(host)||value
+            if prefix == b"v20" and len(plain) > 32:
+                plain = plain[32:]
             return plain.decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             return None
@@ -68,6 +72,18 @@ def load_zhipin_cookies_for_playwright() -> tuple[list[dict[str, Any]], dict[str
         rows = query_cookie_rows(cookie_db)
     except Exception as exc:  # noqa: BLE001
         return [], {"ok": False, "error": type(exc).__name__, "message": str(exc)[:240]}
+
+    prefixes: dict[str, int] = {}
+    for _host, _name, enc, *_rest in rows:
+        pfx = (enc or b"")[:3].decode("latin1", errors="replace") if enc else "empty"
+        prefixes[pfx] = prefixes.get(pfx, 0) + 1
+
+    has_abe = False
+    try:
+        osc = json.loads(local_state.read_text(encoding="utf-8")).get("os_crypt", {})
+        has_abe = bool(osc.get("app_bound_encrypted_key"))
+    except Exception:
+        pass
 
     out: list[dict[str, Any]] = []
     skipped = 0
@@ -100,7 +116,12 @@ def load_zhipin_cookies_for_playwright() -> tuple[list[dict[str, Any]], dict[str
         "skipped_undecryptable": skipped,
         "hosts": sorted({c["domain"] for c in out}),
         "names": sorted({c["name"] for c in out}),
+        "encrypted_prefixes": prefixes,
+        "has_app_bound_encrypted_key": has_abe,
     }
+    if skipped and not out and has_abe and prefixes.get("v20"):
+        meta["error"] = "abe_v20_cookies_need_elevation_or_profile_cdp"
+        meta["ok"] = False
     return out, meta
 
 

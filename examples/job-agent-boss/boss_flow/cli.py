@@ -112,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=True,
             out_dir=args.out_dir,
             allow_cookie_bridge=not args.require_cdp,
+            allow_profile_cdp=True,
         )
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))

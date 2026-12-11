@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 from urllib.request import urlopen
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
-Mode = Literal["connect", "launch"]
+Mode = Literal["connect", "launch", "profile_cdp"]
 
 
 @dataclass
@@ -20,11 +24,38 @@ class Session:
     page: Page
     mode: Mode
     endpoint: str | None = None
+    child_proc: subprocess.Popen | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     async def close(self) -> None:
-        # In connect mode, do not close the user's browser — only disconnect.
+        # In connect mode to a pre-existing browser, only disconnect.
         if self.mode == "connect":
             await self.playwright.stop()
+            return
+        if self.mode == "profile_cdp":
+            try:
+                await self.playwright.stop()
+            except Exception:
+                pass
+            proc = self.child_proc
+            if proc is not None:
+                pid = proc.pid
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                    elif proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            proc.kill()
+                except Exception:
+                    pass
             return
         await self.context.close()
         await self.browser.close()
@@ -43,10 +74,86 @@ def probe_cdp(endpoint: str = "http://127.0.0.1:9222", timeout_s: float = 2.0) -
             "endpoint": endpoint,
             "browser": data.get("Browser"),
             "webSocketDebuggerUrl_present": bool(data.get("webSocketDebuggerUrl")),
-            # intentionally omit webSocketDebuggerUrl value
         }
     except Exception as exc:  # noqa: BLE001 — probe must never raise
         return {"ok": False, "endpoint": endpoint, "error_type": type(exc).__name__, "error": str(exc)[:200]}
+
+
+def _edge_exe() -> Path | None:
+    candidates = [
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def edge_process_snapshot() -> dict[str, Any]:
+    """Best-effort msedge process info without killing anything."""
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", "IMAGENAME eq msedge.exe", "/FO", "CSV", "/NH"],
+            text=True,
+            errors="replace",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"running": None, "error": str(exc)[:120]}
+    lines = [ln for ln in out.splitlines() if "msedge.exe" in ln.lower()]
+    return {"running": bool(lines), "rows": len(lines)}
+
+
+def start_edge_profile_debugging(
+    *,
+    port: int = 9222,
+    profile_directory: str = "Default",
+    ready_timeout_s: float = 45.0,
+) -> tuple[subprocess.Popen, str, dict[str, Any]]:
+    """Start Edge on the user's profile with remote debugging. Caller owns shutdown.
+
+    Requires Edge to be fully closed so the profile lock is free. Does not
+    decrypt cookies; Edge itself holds the logged-in session.
+    """
+    exe = _edge_exe()
+    if exe is None:
+        raise FileNotFoundError("msedge.exe not found")
+    snap = edge_process_snapshot()
+    if snap.get("running"):
+        raise RuntimeError("msedge_already_running_refusing_profile_cdp_start")
+    endpoint = f"http://127.0.0.1:{port}"
+    if probe_cdp(endpoint, timeout_s=0.5).get("ok"):
+        raise RuntimeError(f"cdp_port_already_in_use:{port}")
+    args = [
+        str(exe),
+        f"--remote-debugging-port={port}",
+        f"--profile-directory={profile_directory}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-popup-blocking",
+        "about:blank",
+    ]
+    # CREATE_NEW_PROCESS_GROUP on Windows so terminate is scoped to this tree when possible
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(args, creationflags=creationflags)
+    meta: dict[str, Any] = {"pid": proc.pid, "port": port, "profile_directory": profile_directory}
+    deadline = time.time() + ready_timeout_s
+    last = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"edge_exited_early_code={proc.returncode}")
+        last = probe_cdp(endpoint, timeout_s=1.0)
+        if last.get("ok"):
+            meta["cdp"] = {k: last[k] for k in ("ok", "endpoint", "browser") if k in last}
+            return proc, endpoint, meta
+        time.sleep(0.5)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    raise TimeoutError(f"cdp_not_ready:{last}")
 
 
 async def connect_cdp(endpoint: str = "http://127.0.0.1:9222") -> Session:
@@ -58,6 +165,26 @@ async def connect_cdp(endpoint: str = "http://127.0.0.1:9222") -> Session:
         context = await browser.new_context()
     page = context.pages[0] if context.pages else await context.new_page()
     return Session(playwright=pw, browser=browser, context=context, page=page, mode="connect", endpoint=endpoint)
+
+
+async def connect_profile_cdp(endpoint: str, child_proc: subprocess.Popen, meta: dict[str, Any] | None = None) -> Session:
+    pw = await async_playwright().start()
+    browser = await pw.chromium.connect_over_cdp(endpoint)
+    if browser.contexts:
+        context = browser.contexts[0]
+    else:
+        context = await browser.new_context()
+    page = context.pages[0] if context.pages else await context.new_page()
+    return Session(
+        playwright=pw,
+        browser=browser,
+        context=context,
+        page=page,
+        mode="profile_cdp",
+        endpoint=endpoint,
+        child_proc=child_proc,
+        extra=meta or {},
+    )
 
 
 async def launch_edge(user_data_dir: str | None = None, channel: str = "msedge", headless: bool = False) -> Session:
@@ -72,7 +199,6 @@ async def launch_edge(user_data_dir: str | None = None, channel: str = "msedge",
         page = context.pages[0] if context.pages else await context.new_page()
         browser = context.browser
         if browser is None:
-            # Persistent context may expose browser=None; wrap via a tiny shim using context only.
             class _BrowserShim:
                 contexts = [context]
             browser = _BrowserShim()  # type: ignore[assignment]

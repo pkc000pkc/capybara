@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .driver import Session, connect_cdp, launch_edge, probe_cdp
 from playwright.async_api import async_playwright
+
+from .driver import (
+    Session,
+    connect_cdp,
+    connect_profile_cdp,
+    edge_process_snapshot,
+    launch_edge,
+    probe_cdp,
+    start_edge_profile_debugging,
+)
 from .edge_cookie_bridge import open_context_with_edge_zhipin_cookies
 from .llm_hooks import AlwaysAcceptMatcher, JobMatcher, MessageDrafter, PlaceholderDrafter
 from .listen import listen_messages
@@ -27,12 +36,13 @@ async def run_flow(
     cdp: str | None = "http://127.0.0.1:9222",
     launch: bool = False,
     query: str = "Java",
-    city: str = "101010100",
+    city: str = "101280100",
     dry_run: bool = True,
     out_dir: str | Path | None = None,
     matcher: JobMatcher | None = None,
     drafter: MessageDrafter | None = None,
     allow_cookie_bridge: bool = True,
+    allow_profile_cdp: bool = True,
 ) -> dict[str, Any]:
     matcher = matcher or AlwaysAcceptMatcher()
     drafter = drafter or PlaceholderDrafter()
@@ -42,8 +52,10 @@ async def run_flow(
         "city": city,
         "dry_run": dry_run,
         "cdp_probe": probe_cdp(cdp) if cdp else None,
+        "edge_snapshot": edge_process_snapshot(),
         "steps": {},
         "blockers": [],
+        "notes": [],
     }
 
     session: Session | None = None
@@ -60,31 +72,50 @@ async def run_flow(
             report["cdp_endpoint"] = cdp
             page = session.page
         else:
-            if not allow_cookie_bridge:
-                report["blockers"].append(
-                    "edge_cdp_unavailable_no_restart: Edge has no --remote-debugging-port; "
-                    "refusing cookie bridge because --require-cdp was set"
-                )
-                report["finished_at"] = _now_iso()
-                return report
-            # Fallback: decrypt Edge zhipin cookies in memory into a fresh Edge/Chromium
-            # without restarting the user's Edge. CDP attach remains preferred.
-            report["attach_mode"] = "edge_cookie_bridge"
-            if report.get("cdp_probe") and not report["cdp_probe"].get("ok"):
-                report["notes"] = report.get("notes") or []
+            started = False
+            if allow_profile_cdp and not (report.get("edge_snapshot") or {}).get("running"):
+                # Edge is closed: start it on the user profile with debugging so the
+                # logged-in session is available without decrypting ABE cookies.
+                try:
+                    port = 9222
+                    if cdp and "://" in cdp:
+                        try:
+                            port = int(cdp.rsplit(":", 1)[-1].split("/")[0])
+                        except Exception:
+                            port = 9222
+                    proc, endpoint, meta = start_edge_profile_debugging(port=port)
+                    report["notes"].append("started_edge_profile_cdp_because_edge_was_closed")
+                    report["profile_cdp_meta"] = meta
+                    session = await connect_profile_cdp(endpoint, proc, meta)
+                    report["attach_mode"] = "profile_cdp"
+                    report["cdp_endpoint"] = endpoint
+                    page = session.page
+                    started = True
+                except Exception as exc:  # noqa: BLE001
+                    report["notes"].append(f"profile_cdp_start_failed:{type(exc).__name__}:{str(exc)[:200]}")
+
+            if not started:
+                if not allow_cookie_bridge:
+                    report["blockers"].append(
+                        "edge_cdp_unavailable_no_restart: Edge has no --remote-debugging-port; "
+                        "refusing cookie bridge because --require-cdp was set"
+                    )
+                    report["finished_at"] = _now_iso()
+                    return report
+                report["attach_mode"] = "edge_cookie_bridge"
                 report["notes"].append(
-                    "cdp_attach_blocked_without_restart; trying in-memory Edge cookie bridge"
+                    "cdp_attach_blocked; trying in-memory Edge cookie bridge"
                 )
-            pw_cm = await async_playwright().start()
-            cookie_browser, page, meta = await open_context_with_edge_zhipin_cookies(pw_cm, headless=False)
-            report["cookie_bridge_meta"] = meta
-            if page is None:
-                report["blockers"].append(
-                    "edge_cdp_unavailable_and_cookie_bridge_failed:" + str(meta.get("error") or meta)
-                )
-                report["finished_at"] = _now_iso()
-                await pw_cm.stop()
-                return report
+                pw_cm = await async_playwright().start()
+                cookie_browser, page, meta = await open_context_with_edge_zhipin_cookies(pw_cm, headless=False)
+                report["cookie_bridge_meta"] = meta
+                if page is None:
+                    report["blockers"].append(
+                        "edge_cdp_unavailable_and_cookie_bridge_failed:" + str(meta.get("error") or meta)
+                    )
+                    report["finished_at"] = _now_iso()
+                    await pw_cm.stop()
+                    return report
         search_res = await search_jobs(page, query=query, city=city)
         report["steps"]["search"] = asdict(search_res)
         if not search_res.ok:
@@ -130,11 +161,7 @@ async def run_flow(
             path = Path(out_dir)
             path.mkdir(parents=True, exist_ok=True)
             out = path / f"boss-flow-report-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
-            # scrub any accidental secrets
             text = json.dumps(report, ensure_ascii=False, indent=2)
-            for key in ("wt2", "Authorization", "cookie", "Cookie", "token"):
-                if key in text and "cookie_names" not in text:
-                    pass
             out.write_text(text, encoding="utf-8")
             report["report_path"] = str(out)
     return report
