@@ -17,6 +17,7 @@ from .driver import (
     edge_process_snapshot,
     launch_edge,
     probe_cdp,
+    start_edge_copied_profile_debugging,
     start_edge_profile_debugging,
 )
 from .edge_cookie_bridge import open_context_with_edge_zhipin_cookies
@@ -74,25 +75,51 @@ async def run_flow(
         else:
             started = False
             if allow_profile_cdp and not (report.get("edge_snapshot") or {}).get("running"):
-                # Edge is closed: start it on the user profile with debugging so the
-                # logged-in session is available without decrypting ABE cookies.
+                # Edge refuses CDP on the real default User Data dir. Copy profile to a
+                # non-default dir and attach. Also try direct profile start (usually fails).
+                port = 9222
+                if cdp and "://" in cdp:
+                    try:
+                        port = int(cdp.rsplit(":", 1)[-1].split("/")[0])
+                    except Exception:
+                        port = 9222
                 try:
-                    port = 9222
-                    if cdp and "://" in cdp:
-                        try:
-                            port = int(cdp.rsplit(":", 1)[-1].split("/")[0])
-                        except Exception:
-                            port = 9222
-                    proc, endpoint, meta = start_edge_profile_debugging(port=port)
-                    report["notes"].append("started_edge_profile_cdp_because_edge_was_closed")
+                    proc, endpoint, meta = start_edge_copied_profile_debugging(port=port)
+                    report["notes"].append("started_edge_copied_profile_cdp")
                     report["profile_cdp_meta"] = meta
                     session = await connect_profile_cdp(endpoint, proc, meta)
-                    report["attach_mode"] = "profile_cdp"
+                    report["attach_mode"] = "copied_profile_cdp"
                     report["cdp_endpoint"] = endpoint
                     page = session.page
+                    # Session evidence: cookie names only
+                    try:
+                        cookies = await session.context.cookies()
+                        znames = sorted({c.get("name") for c in cookies if "zhipin" in (c.get("domain") or "")})
+                        report["session_cookie_names"] = znames
+                        report["session_has_wt2"] = "wt2" in znames
+                        report["session_has_bst"] = "bst" in znames
+                        if "wt2" not in znames:
+                            report["notes"].append(
+                                "copied_profile_missing_wt2_session_cookie; geek login likely inactive"
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        report["notes"].append(f"cookie_name_probe_failed:{type(exc).__name__}")
                     started = True
                 except Exception as exc:  # noqa: BLE001
-                    report["notes"].append(f"profile_cdp_start_failed:{type(exc).__name__}:{str(exc)[:200]}")
+                    report["notes"].append(f"copied_profile_cdp_failed:{type(exc).__name__}:{str(exc)[:200]}")
+                    try:
+                        proc, endpoint, meta = start_edge_profile_debugging(port=port)
+                        report["notes"].append("fallback_direct_profile_cdp_attempt")
+                        report["profile_cdp_meta"] = meta
+                        session = await connect_profile_cdp(endpoint, proc, meta)
+                        report["attach_mode"] = "profile_cdp"
+                        report["cdp_endpoint"] = endpoint
+                        page = session.page
+                        started = True
+                    except Exception as exc2:  # noqa: BLE001
+                        report["notes"].append(
+                            f"profile_cdp_start_failed:{type(exc2).__name__}:{str(exc2)[:200]}"
+                        )
 
             if not started:
                 if not allow_cookie_bridge:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,6 +140,101 @@ def start_edge_profile_debugging(
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     proc = subprocess.Popen(args, creationflags=creationflags)
     meta: dict[str, Any] = {"pid": proc.pid, "port": port, "profile_directory": profile_directory}
+    deadline = time.time() + ready_timeout_s
+    last = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"edge_exited_early_code={proc.returncode}")
+        last = probe_cdp(endpoint, timeout_s=1.0)
+        if last.get("ok"):
+            meta["cdp"] = {k: last[k] for k in ("ok", "endpoint", "browser") if k in last}
+            return proc, endpoint, meta
+        time.sleep(0.5)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    raise TimeoutError(f"cdp_not_ready:{last}")
+
+
+
+
+def _default_edge_user_data() -> Path:
+    local = os.environ.get("LOCALAPPDATA") or ""
+    return Path(local) / "Microsoft" / "Edge" / "User Data"
+
+
+def start_edge_copied_profile_debugging(
+    *,
+    port: int = 9222,
+    profile_directory: str = "Default",
+    ready_timeout_s: float = 60.0,
+    copy_root: Path | None = None,
+) -> tuple[subprocess.Popen, str, dict[str, Any]]:
+    """Copy Local State + Default into a non-default user-data-dir and start CDP.
+
+    Edge refuses --remote-debugging-port on the real default User Data path
+    ("DevTools remote debugging requires a non-default data directory").
+    A copied profile allows CDP. Session cookies may still fail to load when
+    App-Bound Encryption / device-bound session state does not transfer; callers
+    must verify cookie names (never values) after attach.
+    """
+    import shutil
+
+    exe = _edge_exe()
+    if exe is None:
+        raise FileNotFoundError("msedge.exe not found")
+    snap = edge_process_snapshot()
+    if snap.get("running"):
+        raise RuntimeError("msedge_already_running_refusing_copied_profile_start")
+    endpoint = f"http://127.0.0.1:{port}"
+    if probe_cdp(endpoint, timeout_s=0.5).get("ok"):
+        raise RuntimeError(f"cdp_port_already_in_use:{port}")
+
+    src = _default_edge_user_data()
+    dst = Path(copy_root) if copy_root else Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "boss-edge-ud-cdp"
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    (dst / profile_directory / "Network").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / "Local State", dst / "Local State")
+    # Prefer full Default copy minus bulky caches
+    src_prof = src / profile_directory
+    dst_prof = dst / profile_directory
+    if src_prof.exists():
+        shutil.copytree(
+            src_prof,
+            dst_prof,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(
+                "Cache", "Code Cache", "GPUCache", "Service Worker",
+                "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
+                "ShaderCache", "blob_storage",
+            ),
+        )
+    else:
+        raise FileNotFoundError(f"missing profile: {src_prof}")
+
+    # Quote user-data-dir: paths contain spaces ("User Data" copies under TEMP usually OK,
+    # but still quote). Use ProcessStartInfo-equivalent via list args (no shell split).
+    args = [
+        str(exe),
+        f"--user-data-dir={dst}",
+        f"--profile-directory={profile_directory}",
+        f"--remote-debugging-port={port}",
+        "--remote-allow-origins=*",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "about:blank",
+    ]
+    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    proc = subprocess.Popen(args, creationflags=creationflags)
+    meta: dict[str, Any] = {
+        "pid": proc.pid,
+        "port": port,
+        "profile_directory": profile_directory,
+        "copied_user_data_dir": str(dst),
+        "note": "edge_requires_non_default_user_data_dir_for_cdp",
+    }
     deadline = time.time() + ready_timeout_s
     last = None
     while time.time() < deadline:

@@ -28,6 +28,7 @@ async def search_jobs(
     guard = await diagnose_page(page)
     if guard["blocked"]:
         return StepResult(step="search", ok=False, detail={"guard": guard}, blocker="login_or_security_check")
+    # Soft _security_check alone does not abort; continue to scrape if cards exist.
 
     script = """
     async ({ city, pageNo, pageSize, query }) => {
