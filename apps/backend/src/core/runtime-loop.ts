@@ -83,6 +83,7 @@ function isInside(root: string, target: string): boolean {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
 }
 
+import { duplicateToolCandidateIds } from '#core/prompt-candidate-filter'
 import { INTERNAL_RESOURCE_TOOLS } from '#core/runtime-resource-tools'
 import { bindRuntimeSkillActivation, selectRuntimeSkills } from '#core/runtime-skill-projection'
 import { assertRuntimeCapabilityCall, assertRuntimeDecision, capabilityAccessDenial, capabilityHash, hasRunnableBranch, projectRuntimeCapabilities, runtimeCapabilityBinding, runtimeDelegationGuidance, runtimeExecutionState, runtimeHumanQuestionTargets, RuntimeCapabilityError, selectRuntimeCapabilities, type RuntimeCapability } from '#core/runtime-capability-projection'
@@ -5707,9 +5708,18 @@ export class RuntimeLoop extends Loop {
     const showNativeFileQuotes = rawHistory.some(message => message.role === 'tool'
       && (message.name === 'read_file' || (message.name === 'read_runtime_artifact' && message.content.includes('"mode":"file_lines"'))))
     let prefix = this.v2SystemPrompt('', requestBinding, capabilityProjection, fileHistory, editOutcomes, showNativeFileQuotes)
-    const excludedCandidateIds = sessionDocument.candidates.filter(candidate => candidate.status === 'pending'
+    const compactCandidateIds = new Set<string>([
+      ...(fileHistory ? fileHistory.bodyReferences.keys() : []),
+      ...(fileHistory ? fileHistory.resourceLoadCandidateIds : []),
+    ])
+    const duplicatedToolCandidates = new Set(duplicateToolCandidateIds(sessionDocument.candidates, rawHistory)
+      .filter(id => !compactCandidateIds.has(id)))
+    const excludedCandidateIds = sessionDocument.candidates.filter(candidate => duplicatedToolCandidates.has(candidate.id)
+      || (candidate.status === 'pending'
       && candidate.source.actor === 'tool' && candidate.source.toolName === 'read_file'
-      && coveredExcerptArtifacts.has(candidate.rawArtifactId)).map(candidate => candidate.id)
+      && coveredExcerptArtifacts.has(candidate.rawArtifactId))).map(candidate => candidate.id)
+    const duplicatedProjectToolCandidates = duplicateToolCandidateIds(projectDocument.candidates, rawHistory)
+      .filter(id => !compactCandidateIds.has(id))
     const recalledCandidates = sessionDocument.candidates.filter((candidate) => candidate.source.actor === 'memory'
       && candidate.source.sourceId.startsWith('recall:') && candidate.status === 'pending').map((candidate) => candidate.id)
     const currentUserCandidate = sessionDocument.candidates.filter((candidate) => candidate.source.actor === 'user' && candidate.source.sourceId === latestUserId).at(-1)
@@ -5746,6 +5756,7 @@ export class RuntimeLoop extends Loop {
         includeSections: ['information', 'candidates'],
         pinnedEntryIds: pinnedProject,
         pinnedHeadingIds: pinnedProjectHeadings,
+        excludeCandidateIds: duplicatedProjectToolCandidates,
         sectionOrder: ['information', 'candidates', 'messages', 'system', 'tools'],
       })
       const session = this.contextDocumentEngine.project({
