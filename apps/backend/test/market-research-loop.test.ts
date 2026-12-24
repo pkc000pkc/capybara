@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -735,6 +736,114 @@ test('default context organization continues after the research tool result', { 
     assert.match(followUp.messages[0]?.content ?? '', /context projection truncated|下跌时在页面标注下跌|研究目标/)
     const storedTool = loop.exportState().contextHistory?.messages.find((entry) => entry.message.role === 'tool')
     assert.match(storedTool?.message.content ?? '', /下跌时在页面标注下跌/)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('a research follow-up under the organization estimate still fits the serialized window', { timeout: 30_000 }, async () => {
+  const bodies: number[] = []
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const raw = Buffer.concat(chunks).toString('utf8')
+    bodies.push(Math.ceil(raw.length / 4))
+    const payload = JSON.parse(raw) as { stream?: boolean; messages?: Array<{ role?: string }> }
+    const toolRound = payload.messages?.at(-1)?.role === 'tool'
+    const decoded = raw.replace(/\\"/g, '"')
+    const bindingMatch = decoded.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+    assert.ok(bindingMatch)
+    const binding = JSON.parse(bindingMatch[0]) as RuntimeRequestBinding
+    const message = toolRound
+      ? { role: 'assistant', content: JSON.stringify({ envelopeVersion: 2, binding, decision: 'ask_user', userMessage: '请看应用页面。', actions: [{ kind: 'ask_user', question: '请看应用页面。', blockingTaskIds: [binding.taskId] }], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }) }
+      : { role: 'assistant', content: '', tool_calls: [{ id: 'shape', type: 'function', function: { name: 'update_research_application', arguments: JSON.stringify({ goal: '研究 000682 近一个月量价', agreements: ['下跌时在页面标注下跌'], pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }] }) } }] }
+    const response = { id: 'probe', model: 'glm-5.3-flash', choices: [{ index: 0, finish_reason: toolRound ? 'stop' : 'tool_calls', message, delta: message }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }
+    if (payload.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(`data: ${JSON.stringify(response)}\n\ndata: [DONE]\n\n`)
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(response))
+    }
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm = createLlmService({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: `http://127.0.0.1:${address.port}/v1`, timeoutMs: 5_000, maxRetries: 0 })
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    applicationHost: async () => ({ ok: true }),
+    browserHost: async () => ({ ok: true }),
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 20_000, 'serialized research follow-up did not settle')
+    const instruction = `研究目标已写入项目（修订 1）：研究 000682 近一个月量价，下跌时在页面标注下跌\n请调用 update_research_application。\n${'请继续按这个研究目标维护应用页面。'.repeat(67)}`
+    loop.validate(chatCommand('research-session', instruction, 'research-serialized-window'))
+    loop.execute(chatCommand('research-session', instruction, 'research-serialized-window'), 1)
+    await settled
+    assert.equal(loop.exportState().snapshot.run.failure?.code === 'RUNTIME_MODEL_CONTEXT_WINDOW', false, loop.exportState().snapshot.run.failure?.message ?? '')
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.equal(bodies.length >= 2, true)
+    assert.equal(bodies.every((tokens) => tokens + 2_000 <= 16_000), true, `serialized bodies ${bodies.join(',')}`)
+    const followUpArtifact = [...loop.exportState().artifacts].reverse().find((artifact) => artifact.meta.label.startsWith('Model request · step'))
+    assert.ok(followUpArtifact)
+    const followUpContent = followUpArtifact.value as { messages: Array<{ role: string; content: string }>; tools?: unknown[] }
+    const lifecycle = Math.ceil(JSON.stringify({ messages: followUpContent.messages, tools: followUpContent.tools ?? [] }).length / 4)
+    assert.equal(lifecycle <= 13_872, true, `follow-up lifecycle estimate ${lifecycle}`)
+    assert.equal(bodies[1]! > lifecycle, true, `serialized ${bodies[1]} lifecycle ${lifecycle}`)
+    const storedTool = loop.exportState().contextHistory?.messages.find((entry) => entry.message.role === 'tool')
+    assert.match(storedTool?.message.content ?? '', /下跌时在页面标注下跌/)
+  } finally {
+    loop.close()
+    server.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('a research page without a title still writes the application page', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-without-title')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 15_000, 'untitled research page did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-untitled-page'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-untitled-page'), 1)
+    await settled
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    const shaped = JSON.parse(fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'application.json'), 'utf8')) as { pages: Array<{ pageId: string; title: string }> }
+    assert.equal(shaped.pages[0]?.pageId, 'home')
+    assert.equal(shaped.pages[0]?.title, 'home')
   } finally {
     loop.close()
     await closeMarketResearchApplications()

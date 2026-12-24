@@ -200,7 +200,7 @@ export const INTERNAL_RESOURCE_TOOLS: InternalResourceToolDefinition[] = [
               title: { type: 'string', minLength: 1, maxLength: 120 },
               sections: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, maxItems: 12 },
             },
-            required: ['page_id', 'title'],
+            required: ['page_id'],
             additionalProperties: false,
           },
         },

@@ -5388,6 +5388,90 @@ export class RuntimeLoop extends Loop {
     return [boundedSystem, ...view]
   }
 
+  /** Character estimate of the body the hard window guard will measure. */
+  private estimatedHardGuardInputTokens(request: LlmChatRequest, config: { model: string; protocol: string }): number {
+    const internal = JSON.stringify({
+      messages: request.messages,
+      tools: request.tools ?? [],
+      responseFormat: request.responseFormat,
+      clientMetadata: request.clientMetadata,
+      temperature: request.temperature,
+      reasoningEffort: request.reasoningEffort,
+      thinking: request.thinking,
+      maxTokens: request.maxTokens,
+    })
+    const transportMessages = request.messages.map((message) => {
+      if (message.role === 'tool') {
+        return { role: 'tool', content: message.content, tool_call_id: message.toolCallId }
+      }
+      return {
+        role: message.role,
+        content: message.content,
+        ...(message.toolCalls?.length ? {
+          tool_calls: message.toolCalls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+          })),
+        } : {}),
+        ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+      }
+    })
+    const transportTools = (request.tools ?? []).map((tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+    }))
+    const transport = config.protocol === 'chat-completions'
+      ? JSON.stringify({
+        model: config.model,
+        messages: transportMessages,
+        tools: transportTools,
+        thinking: request.thinking ?? { type: 'enabled' },
+        reasoning_effort: request.reasoningEffort ?? 'low',
+        max_tokens: request.maxTokens,
+        stream: true,
+      })
+      : JSON.stringify({
+        model: config.model,
+        instructions: request.messages.find((message) => message.role === 'system')?.content,
+        input: transportMessages.filter((message) => message.role !== 'system'),
+        tools: (request.tools ?? []).map((tool) => ({ type: 'function', name: tool.name, description: tool.description, parameters: tool.parameters })),
+        max_output_tokens: request.maxTokens,
+        stream: true,
+      })
+    // The provider body is what the hard guard measures. Fields added after
+    // bounding are already included in this serialized estimate.
+    return Math.ceil(Math.max(internal.length, transport.length) / 4)
+  }
+
+  /** Compact only the outbound request when the serialized body would miss the hard window. */
+  private fitRequestMessagesToHardWindow(request: LlmChatRequest, config: { model: string; protocol: string }): LlmMessage[] {
+    const limit = this.availableInputTokens()
+    if (this.estimatedHardGuardInputTokens(request, config) <= limit) return request.messages
+    const system = request.messages[0]
+    if (!system || system.role !== 'system') return request.messages
+    let messages = this.fitOrganizedModelMessages(system, request.messages.slice(1), request.tools ?? [], Math.max(0, limit - 512))
+    let next = { ...request, messages }
+    for (let attempt = 0; attempt < 4 && this.estimatedHardGuardInputTokens(next, config) > limit; attempt += 1) {
+      const overflow = this.estimatedHardGuardInputTokens(next, config) - limit
+      const current = next.messages[0]
+      if (!current || current.role !== 'system') break
+      const maxCharacters = Math.max(512, current.content.length - overflow * 4)
+      if (maxCharacters >= current.content.length) break
+      const headCharacters = Math.floor(maxCharacters * 0.65)
+      const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+      const truncated = `${current.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? current.content.slice(-tailCharacters) : ''}`
+      const bindings = current.content.match(/<!-- capybara:context-binding data=\{.*?\} -->/g) ?? []
+      const missingBindings = bindings.filter((binding) => !truncated.includes(binding))
+      messages = [{
+        ...current,
+        content: missingBindings.length ? `${truncated}\n${missingBindings.join('\n')}` : truncated,
+      }, ...next.messages.slice(1).map((message) => this.compactOutboundToolMessage(message))]
+      next = { ...next, messages }
+    }
+    return next.messages
+  }
+
   /** Shrink tool bodies and the protected system prompt for one outbound request. */
   private fitOrganizedModelMessages(
     system: LlmMessage,
@@ -5999,6 +6083,7 @@ export class RuntimeLoop extends Loop {
         : {}),
       signal: controller.signal,
     }
+    request.messages = this.fitRequestMessagesToHardWindow(request, llmConfig)
     let lastRetry: LlmRetryNotification | undefined
     Object.defineProperty(request, 'onRetry', {
       enumerable: false,
@@ -14064,11 +14149,13 @@ export class RuntimeLoop extends Loop {
     if (args.pages !== undefined) {
       if (!Array.isArray(args.pages)) throw new Error('update_research_application pages must be an array')
       pages = args.pages.map((page) => {
-        if (!isObject(page) || typeof page.page_id !== 'string' || !page.page_id.trim() || typeof page.title !== 'string' || !page.title.trim()) {
-          throw new Error('update_research_application pages require page_id and title')
+        if (!isObject(page) || typeof page.page_id !== 'string' || !page.page_id.trim()) {
+          throw new Error('update_research_application pages require page_id')
         }
+        const pageId = page.page_id.trim()
+        const title = typeof page.title === 'string' && page.title.trim() ? page.title.trim() : pageId
         const sections = page.sections === undefined ? ['goal', 'summary'] : stringList(page.sections, 'page sections')
-        return { pageId: page.page_id.trim(), route: '/', title: page.title.trim(), sections: sections ?? ['goal', 'summary'] }
+        return { pageId, route: '/', title, sections: sections ?? ['goal', 'summary'] }
       })
     }
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim())) throw new Error('update_research_application name must be non-empty text')
