@@ -724,6 +724,170 @@ test('a research callback settles when continue only restates the completed writ
   }))
 })
 
+test('a research callback settles after an out-of-scope propose_diff when the agreement is already written', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let sawScopeRepair = false
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      const rendered = request.messages.map((message) => message.content).join('\n')
+      if (rendered.includes('CANDIDATE_NOT_IN_PROJECT_SCOPE')) {
+        sawScopeRepair = true
+        const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        assert.ok(match)
+        const binding = JSON.parse(match[0]) as RuntimeRequestBinding
+        return {
+          provider: 'custom',
+          model: 'loop-test',
+          finishReason: 'stop',
+          raw: {},
+          text: JSON.stringify({
+            envelopeVersion: 2,
+            binding,
+            decision: 'finish',
+            userMessage: '回调已处理，约定已在项目上下文中。',
+            actions: [],
+            planProposal: null,
+            candidateDiffs: [],
+            evidenceRequests: [],
+            uncertainties: [],
+            waitSpec: null,
+            completionCheck: {
+              taskId: binding.taskId,
+              requiredEvidenceRefs: [],
+              requiredActions: [],
+              unresolvedUncertaintyIds: [],
+              summary: '回调已处理，约定已在项目上下文中。',
+            },
+          }),
+        }
+      }
+      if (last?.role === 'tool' && /应用回叫|回叫类型/.test(userText)) {
+        return outOfScopeResearchDiff(request, '回调后在页面写明已处理')
+      }
+      if (/应用回叫|回叫类型/.test(userText)) {
+        return toolCall('update_research_application', {
+          agreements: ['回调后在页面写明已处理'],
+          pages: [{ page_id: 'home', title: '回调后的研究页', sections: ['goal', 'agreements', 'summary', 'data'] }],
+        }, 'callback-scope-shape')
+      }
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-research-app')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'), 1)
+    await first
+    const pageUrl = await waitFor('application page was not served', 5_000, async () => {
+      const stateFile = path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json')
+      if (!fs.existsSync(stateFile)) return undefined
+      const latest = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { pageUrl?: string }
+      return latest.pageUrl
+    })
+    const callbackSettled = waitForRun(loop, 15_000, 'callback run did not settle after the out-of-scope diff')
+    const response = await fetch(`${pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    await callbackSettled
+    assert.equal(sawScopeRepair, true)
+    assert.equal(loop.exportState().snapshot.run.status, 'completed')
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /回调后在页面写明已处理/)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /回调后在页面写明已处理/)
+    assert.equal((loop.exportState().snapshot.projectContextDocumentMarkdown ?? '').includes('candidate-e15a1459-1896-43c7-adb9-0ab86bdaa172'), false)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('an out-of-scope propose_diff does not settle a research callback when the proposed agreement is missing', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const missingBody = '这条约定还没有写入项目上下文'
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      if (request.messages.some((message) => message.content.includes('CANDIDATE_NOT_IN_PROJECT_SCOPE'))
+        || (last?.role === 'tool' && /应用回叫|回叫类型/.test(userText))) {
+        return outOfScopeResearchDiff(request, missingBody)
+      }
+      if (/应用回叫|回叫类型/.test(userText)) {
+        return toolCall('update_research_application', {
+          agreements: ['回调后在页面写明已处理'],
+          pages: [{ page_id: 'home', title: '回调后的研究页', sections: ['goal', 'agreements', 'summary', 'data'] }],
+        }, 'callback-missing-shape')
+      }
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-research-app')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'), 1)
+    await first
+    const pageUrl = await waitFor('application page was not served', 5_000, async () => {
+      const stateFile = path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json')
+      if (!fs.existsSync(stateFile)) return undefined
+      const latest = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { pageUrl?: string }
+      return latest.pageUrl
+    })
+    const callbackFailed = waitForRunFailure(loop, 20_000, 'missing agreement diff settled the callback')
+    const response = await fetch(`${pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    await callbackFailed
+    const failure = loop.exportState().snapshot.run.failure
+    assert.equal(failure?.code, 'RUNTIME_CONTEXT_DIFF_CANDIDATE_SCOPE')
+    assert.equal((loop.exportState().snapshot.projectContextDocumentMarkdown ?? '').includes(missingBody), false)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /回调后在页面写明已处理/)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a finish without completionCheck does not settle before the research writeback', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)
@@ -979,6 +1143,46 @@ test('a live GLM turn can shape the research application and remember the agreem
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
+
+function outOfScopeResearchDiff(request: LlmChatRequest, body: string): LlmChatResponse {
+  const rendered = request.messages.map((message) => message.content).join('\n')
+  const bindingMatch = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  assert.ok(bindingMatch)
+  const project = [...rendered.matchAll(/<!-- capybara:context-binding data=(\{.*?\}) -->/g)]
+    .map((match) => JSON.parse(match[1]!) as { scope?: string; documentId: string; baseRevision: number; projectionId: string; projectionHash: string })
+    .find((item) => item.scope === 'project')
+  assert.ok(project)
+  return {
+    provider: 'custom',
+    model: 'loop-test',
+    finishReason: 'stop',
+    raw: {},
+    text: JSON.stringify({
+      envelopeVersion: 2,
+      binding: JSON.parse(bindingMatch[0]),
+      decision: 'propose_diff',
+      userMessage: '把回调约定写入项目上下文。',
+      actions: [],
+      planProposal: null,
+      candidateDiffs: [{
+        scope: 'project',
+        documentId: project.documentId,
+        baseRevision: project.baseRevision,
+        projectionId: project.projectionId,
+        projectionHash: project.projectionHash,
+        target: { section: 'information', headingPath: ['行情研究约定'] },
+        operation: 'add_entry',
+        payload: { body, evidenceRefs: ['evidence-not-in-project'] },
+        candidateId: 'candidate-e15a1459-1896-43c7-adb9-0ab86bdaa172',
+        idempotencyKey: 'rule-change-agreement-callback-processed-v3',
+      }],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: null,
+      completionCheck: null,
+    }),
+  }
+}
 
 function ask(request: LlmChatRequest): LlmChatResponse {
   const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)

@@ -6796,25 +6796,53 @@ export class RuntimeLoop extends Loop {
         }
         throw error
       }
+      let recoveredResearchDelivery = false
       try {
         this.applyV2EnvelopeDiffs(output.envelope, correlationId, modelPublicationId, requestBinding)
       } catch (error) {
         const code = error instanceof RuntimeStageError ? error.code : error instanceof Error ? error.message : ''
-        if (source?.decision === 'propose_diff' && (code === 'EVIDENCE_NOT_BOUND' || code === 'EVIDENCE_NOT_FOUND')) {
+        if (source?.decision === 'propose_diff' && code === 'CANDIDATE_NOT_IN_PROJECT_SCOPE') {
+          step.detail = { ...step.detail, controlRejection: code }
+          const duplicateDelivery = this.researchCallbackWritebackComplete()
+            && this.researchAgreementInProjectContext()
+            && this.rejectedResearchDiffsAlreadyInProjectContext(output.envelope)
+          const advice = duplicateDelivery
+            ? 'Document edit rejected (CANDIDATE_NOT_IN_PROJECT_SCOPE). No change was applied. The research callback agreement is already in the active project context. Finish this run with the current request binding. Do not propose another project diff for a candidate that is absent from the project document.'
+            : 'Document edit rejected (CANDIDATE_NOT_IN_PROJECT_SCOPE). No change was applied. Use a candidateId that is present in the current project document. If the research agreement is not yet in the active project context, write that context before finishing. Do not invent candidate IDs.'
+          if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text, advice, true, true)) return
+          const settled = duplicateDelivery
+            ? this.recoverCompletedResearchDelivery(JSON.stringify({
+              decision: 'finish',
+              userMessage: output.content.trim() || '回调已处理，约定已在项目上下文中。',
+              completionCheck: null,
+              actions: [],
+            }), requestBinding)
+            : undefined
+          if (settled?.envelope) {
+            output = settled
+            recoveredResearchDelivery = true
+          } else {
+            throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_CANDIDATE_SCOPE', 'project diff candidate is not in the project document', true)
+          }
+        }
+        if (!recoveredResearchDelivery && source?.decision === 'propose_diff' && (code === 'EVIDENCE_NOT_BOUND' || code === 'EVIDENCE_NOT_FOUND')) {
           step.detail = { ...step.detail, controlRejection: code }
           if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, '',
             `Document edit rejected (${code}). No change was applied. For each proposed edit, use only evidence IDs on its own candidate-ref. Split independent source claims into separate edits and bind each to its actual candidate. Copy the current request and document bindings. Preserve previously applied work.`, true, true)) return
           throw new RuntimeStageError('model_protocol', code, 'document diff evidence does not belong to its candidate', true)
         }
-        const staleBinding = ['RUNTIME_ENVELOPE_DOCUMENT_MISMATCH', 'PROJECTION_NOT_PUBLISHED', 'PROJECTION_BINDING_CONFLICT',
-          'PROJECTION_REVISION_CONFLICT', 'CONTEXT_REVISION_CONFLICT', 'PROJECTION_HASH_CONFLICT', 'CANDIDATE_NOT_IN_PROJECTION',
-          'TREE_NODE_HASH_CONFLICT', 'TREE_NODE_NOT_IN_PROJECTION', 'TREE_REFERENCE_NOT_IN_PROJECTION'].includes(code)
-        if (staleBinding && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text,
-          `Document edit rejected (${code}). Recheck recentContextEdits and the new document projection. If the edit is still needed, copy scope, documentId, baseRevision, projectionId and projectionHash from that scope's current context-binding, then select visible node IDs, their hashes and bound candidate evidence. Preserve already applied edits.`)) return
-        if (staleBinding) throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_BINDING_REJECTED', code, true)
-        throw error
+        if (!recoveredResearchDelivery) {
+          const staleBinding = ['RUNTIME_ENVELOPE_DOCUMENT_MISMATCH', 'PROJECTION_NOT_PUBLISHED', 'PROJECTION_BINDING_CONFLICT',
+            'PROJECTION_REVISION_CONFLICT', 'CONTEXT_REVISION_CONFLICT', 'PROJECTION_HASH_CONFLICT', 'CANDIDATE_NOT_IN_PROJECTION',
+            'TREE_NODE_HASH_CONFLICT', 'TREE_NODE_NOT_IN_PROJECTION', 'TREE_REFERENCE_NOT_IN_PROJECTION'].includes(code)
+          if (staleBinding && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text,
+            `Document edit rejected (${code}). Recheck recentContextEdits and the new document projection. If the edit is still needed, copy scope, documentId, baseRevision, projectionId and projectionHash from that scope's current context-binding, then select visible node IDs, their hashes and bound candidate evidence. Preserve already applied edits.`)) return
+          if (staleBinding) throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_BINDING_REJECTED', code, true)
+          throw error
+        }
       }
-      if (envelopeToolCalls.length > 0) {
+      if (recoveredResearchDelivery) this.validateTaskCompletion(output.envelope, correlationId)
+      if (!recoveredResearchDelivery && envelopeToolCalls.length > 0) {
         const envelopeCalls = envelopeToolCalls.map((action, index) => ({
           id: `envelope-tool-${output.envelope?.requestId ?? step.id}-${index}-${randomUUID()}`,
           name: action.toolName,
@@ -8363,6 +8391,24 @@ export class RuntimeLoop extends Loop {
     if (this.missingRuntimeCompletionActions(this.taskControl.requiredActions).length) return false
     if (this.missingCompletionEvidence(this.taskControl.requiredEvidenceRefs).length) return false
     return this.projectContextDocumentEngine.snapshot().information.some((entry) => entry.status === 'active')
+  }
+
+  /** The callback agreement is already readable from an active project entry. */
+  private researchAgreementInProjectContext(): boolean {
+    const goal = loadResearchGoal(this.projectDir)
+    if (!goal?.agreements.length) return false
+    const active = this.projectContextDocumentEngine.snapshot().information.filter((entry) => entry.status === 'active')
+    return goal.agreements.every((item) => active.some((entry) => entry.body.includes(item.text)))
+  }
+
+  /** A rejected project diff is redundant only when every proposed body is already stored. */
+  private rejectedResearchDiffsAlreadyInProjectContext(envelope: RuntimeEnvelope): boolean {
+    if (!envelope.candidateDiffs.length) return false
+    const active = this.projectContextDocumentEngine.snapshot().information.filter((entry) => entry.status === 'active')
+    return envelope.candidateDiffs.every((diff) => {
+      const body = diff.body?.trim() ?? ''
+      return body.length > 0 && active.some((entry) => entry.body.includes(body))
+    })
   }
 
   private validateTaskCompletion(envelope: RuntimeEnvelope | undefined, correlationId: string): void {
