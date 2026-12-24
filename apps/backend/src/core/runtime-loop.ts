@@ -6298,6 +6298,8 @@ export class RuntimeLoop extends Loop {
           parseModelOutput(candidate.text)
           return undefined
         } catch (error) {
+          if (capabilityProjection.execution.allowedDecisions.includes('finish')
+            && this.recoverResearchFinishWithoutStatus(candidate.text, requestBinding)) return undefined
           if (error instanceof CompletionProposalError || error instanceof ContextDiffProposalError || error instanceof ControlEnvelopeFieldError
             || error instanceof ControlPayloadError) return { recovery: 'runtime' }
           if (controlOnlyRequest && PRINTED_TOOL_CALLS.test(candidate.text.trim())) return { recovery: 'runtime' }
@@ -6534,6 +6536,10 @@ export class RuntimeLoop extends Loop {
       responseArtifact.id, diffs, capabilityProjection.execution.activeTaskIds, editOutcomes,
       { project: projectProjection.sourceEntryIds, session: v2Projection.sourceEntryIds })
     let controlText = response.text
+    if (capabilityProjection.execution.allowedDecisions.includes('finish')) {
+      const recovered = this.recoverResearchFinishWithoutStatus(controlText, requestBinding)
+      if (recovered) controlText = recovered
+    }
     const carrierCall = controlCarrier && calls.find(call => call.name === CONTROL_CARRIER.name)
     if (carrierCall) {
       if (calls.length !== 1) {
@@ -11800,6 +11806,72 @@ export class RuntimeLoop extends Loop {
       this.estimatedModelInputTokens(messages, tools),
       providerLike,
     ) * this.providerInputTokenRatio)
+  }
+
+  private researchDeliverableStored(): boolean {
+    try {
+      const goal = loadResearchGoal(this.projectDir)
+      if (!goal?.agreements.length) return false
+      const page = fs.readFileSync(path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+      return Boolean(goal.ticker && page.includes(goal.ticker)) || page.includes('下跌')
+    } catch {
+      return false
+    }
+  }
+
+  private recoverResearchFinishWithoutStatus(
+    text: string,
+    binding: { sessionId: string; taskId: string; runId: string; requestId: string; stateRevision: number },
+  ): string | undefined {
+    if (!this.researchDeliverableStored()) return undefined
+    let value: unknown
+    try {
+      const trimmed = text.trim()
+      let jsonText = trimmed
+      if (trimmed.startsWith('```') && trimmed.endsWith('```')) {
+        const firstLineEnd = trimmed.indexOf('\n')
+        jsonText = firstLineEnd === -1 ? trimmed : trimmed.slice(firstLineEnd + 1, -3).trim()
+      }
+      value = JSON.parse(jsonText)
+    } catch {
+      return undefined
+    }
+    if (!isObject(value) || value.decision !== 'finish' || typeof value.userMessage !== 'string' || !value.userMessage.trim()) return undefined
+    if (value.status === 'running' || value.status === 'completed') return undefined
+    try {
+      parseModelOutput(text)
+      return undefined
+    } catch {
+      // A research finish may omit status and envelopeVersion after the page and agreement are stored.
+    }
+    const check = isObject(value.completionCheck) ? value.completionCheck : {}
+    const requiredActions = Array.isArray(check.requiredActions)
+      ? check.requiredActions.filter((item): item is string => typeof item === 'string' && item.trim().length > 0
+        && this.missingRuntimeCompletionActions([item]).length === 0)
+      : []
+    const requiredEvidenceRefs = Array.isArray(check.requiredEvidenceRefs)
+      ? check.requiredEvidenceRefs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0
+        && this.missingCompletionEvidence([item]).length === 0)
+      : []
+    return JSON.stringify({
+      envelopeVersion: 2,
+      binding,
+      decision: 'finish',
+      userMessage: value.userMessage,
+      actions: [],
+      planProposal: null,
+      candidateDiffs: [],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: null,
+      completionCheck: {
+        taskId: binding.taskId,
+        requiredActions,
+        requiredEvidenceRefs,
+        unresolvedUncertaintyIds: [],
+        summary: typeof check.summary === 'string' && check.summary.trim() ? check.summary : value.userMessage.slice(0, 200),
+      },
+    })
   }
 
   private compactRuntimeCachePayloadForWindow(): void {

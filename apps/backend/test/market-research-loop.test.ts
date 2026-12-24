@@ -619,6 +619,118 @@ test('default budget research stays inside a provider-like token window and fini
   }
 })
 
+test('a research finish without status settles after the page and agreement are stored', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let mainCount = 0
+  const incompleteFinish = (request: LlmChatRequest, userMessage: string, withBinding: boolean): LlmChatResponse => {
+    const current = researchBinding(request)
+    return {
+      provider: 'custom', model: 'glm-5.3-flash', finishReason: 'stop', raw: {},
+      usage: { inputTokens: 1200, outputTokens: 40, totalTokens: 1240, cacheReadTokens: mainCount > 2 ? 800 : 0 },
+      text: JSON.stringify({
+        ...(withBinding ? { binding: current } : {}),
+        decision: 'finish',
+        userMessage,
+        completionCheck: {
+          requiredActions: ['call:shape-research-app'],
+          requiredEvidenceRefs: [],
+          unresolvedUncertaintyIds: [],
+          blocking: false,
+        },
+      }),
+    }
+  }
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const organized = organizeResearchHistory(request)
+      if (organized) return organized
+      mainCount += 1
+      if (mainCount === 1) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{
+            id: 'shape-research-app',
+            name: 'update_research_application',
+            arguments: {
+              goal: '研究 000682 近一个月量价',
+              agreements: ['下跌时在页面标注下跌'],
+              pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+            },
+          }],
+        }
+      }
+      if (mainCount === 2) return ask(request)
+      if (mainCount === 3) return incompleteFinish(request, '页面已更新，并记下下跌时在页面标注下跌。', false)
+      return incompleteFinish(request, '仍记得下跌时在页面标注下跌。', true)
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project, sessionId: 'research-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  const waitForSettled = (label: string) => new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} did not settle: ${JSON.stringify(loop.exportState().snapshot.run)}`)), 20_000)
+    const unsubscribe = loop.onEvent((event) => {
+      if (event.type !== 'run.state.changed') return
+      if (event.payload.status === 'failed') {
+        clearTimeout(timer)
+        unsubscribe()
+        reject(new Error(event.payload.failure?.message ?? `${label} failed`))
+      } else if (event.payload.status === 'paused' || event.payload.status === 'completed') {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve(event.payload.status)
+      }
+    })
+  })
+  try {
+    const firstSettled = waitForSettled('research write')
+    const first = {
+      version: 1, kind: 'command', id: 'research-statusless-write', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:00:00.000Z',
+      payload: { clientMessageId: 'research-statusless-write-client', content: [{ type: 'text', text: '请按我的研究目标更新行情应用。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(first)
+    loop.execute(first, 1)
+    assert.equal(await firstSettled, 'paused')
+    const page = fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+    assert.match(page, /000682/)
+    assert.match(page, /下跌/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '下跌时在页面标注下跌'), true)
+    const finishSettled = waitForSettled('statusless finish')
+    const finish = {
+      version: 1, kind: 'command', id: 'research-statusless-finish', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:01:00.000Z',
+      payload: { clientMessageId: 'research-statusless-finish-client', content: [{ type: 'text', text: '页面可以，结束这一轮。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(finish)
+    loop.execute(finish, 2)
+    assert.equal(await finishSettled, 'completed')
+    const followSettled = waitForSettled('remember agreement')
+    const follow = {
+      version: 1, kind: 'command', id: 'research-statusless-remember', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:02:00.000Z',
+      payload: { clientMessageId: 'research-statusless-remember-client', content: [{ type: 'text', text: '请确认是否还记得下跌时在页面标注下跌。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(follow)
+    loop.execute(follow, 3)
+    assert.equal(await followSettled, 'completed')
+    const measurement = loop.getCacheHitMeasurement()
+    assert.ok(measurement.details.length >= 1)
+    assert.ok(measurement.details.every((detail) => detail.status === 'returned'))
+    assert.equal(measurement.totals.at(-1)?.runStatus, 'completed')
+    const exported = JSON.parse(fs.readFileSync(path.join(project, '.capybara/cache-measurement.json'), 'utf8')) as { details: unknown[]; totals: Array<{ runStatus: string }> }
+    assert.ok(exported.details.length >= 1)
+    assert.equal(exported.totals.at(-1)?.runStatus, 'completed')
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 function ask(request: LlmChatRequest): LlmChatResponse {
   const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
