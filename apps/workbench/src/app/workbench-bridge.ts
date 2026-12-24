@@ -35,6 +35,23 @@ export type ProductCapabilityStatus = {
   marketResearch: { state: ProductCapabilityState; detail: string }
 }
 
+export type ResearchGoalView = {
+  goalId: string
+  statement: string
+  ticker?: string
+  revision: number
+  agreements: Array<{ id: string; text: string; source?: string }>
+}
+
+export type ResearchApplicationView = {
+  goal: ResearchGoalView | null
+  application: { versionId: string; versionNumber?: number; name: string; rules: string[]; pages: Array<{ pageId: string; title: string; sections: string[] }>; goalRevision?: number } | null
+  latest: { status?: string; summary?: string; pageUrl?: string; pageFileUrl?: string; missing?: string[]; versionId?: string; ticker?: string } | null
+  pageUrl?: string
+  pageFileUrl?: string
+  serving?: boolean
+}
+
 export type MarketResearchHostResult = {
   status: string
   ticker: string
@@ -175,6 +192,8 @@ export interface WorkbenchNativeBridge {
   getProductCapabilityStatus(input: { opaqueDirectoryRef: string }): Promise<ProductCapabilityStatus>
   runMarketResearch(input: { opaqueDirectoryRef: string; ticker: string; reportUrls: string[]; today?: string }): Promise<MarketResearchHostResult>
   loadMarketResearch(input: { opaqueDirectoryRef: string }): Promise<MarketResearchHostResult | null>
+  setResearchGoal(input: { opaqueDirectoryRef: string; statement: string }): Promise<ResearchGoalView>
+  loadResearchApplication(input: { opaqueDirectoryRef: string }): Promise<ResearchApplicationView>
   readBrowserPage(input: { url: string }): Promise<BrowserReadHostResult>
   openBrowserSession(input: { opaqueDirectoryRef: string; browserInstanceId?: string; url: string; allowExternal: boolean; allowedOrigins: string[]; layout?: 'side' | 'full'; resume?: boolean }): Promise<{ opened: boolean; state: BrowserSessionState }>
   navigateBrowserSession(input: { opaqueDirectoryRef: string; browserInstanceId: string; url: string }): Promise<BrowserSessionState>
@@ -253,6 +272,8 @@ export function createMockNativeBridge(selection: NativeProjectDirectorySelectio
     },
     async runMarketResearch() { throw new Error('mock runtime bridge is not connected') },
     async loadMarketResearch() { throw new Error('mock runtime bridge is not connected') },
+    async setResearchGoal() { throw new Error('mock runtime bridge is not connected') },
+    async loadResearchApplication() { throw new Error('mock runtime bridge is not connected') },
     async readBrowserPage() { throw new Error('mock runtime bridge is not connected') },
     async openBrowserSession() { throw new Error('mock runtime bridge is not connected') },
     async navigateBrowserSession() { throw new Error('mock runtime bridge is not connected') },

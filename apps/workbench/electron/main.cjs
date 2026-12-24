@@ -491,6 +491,36 @@ ipcMain.handle("capybara:market-research-load", async (_event, input) => {
   return latestPersistentMarketResearchResult(record.selectedPath);
 });
 
+ipcMain.handle("capybara:research-goal-set", async (_event, input) => {
+  if (!projectRegistry) throw new Error("desktop project registry is not ready");
+  const ref = input && typeof input.opaqueDirectoryRef === "string" ? input.opaqueDirectoryRef : "";
+  const record = projectRegistry.getRecord(ref);
+  if (!record) throw new Error("opaque directory reference is unknown or expired");
+  const statement = typeof input?.statement === "string" ? input.statement.trim() : "";
+  if (!statement) throw new Error("研究目标不能为空");
+  ensureProjectStorage(record.selectedPath);
+  const response = await fetch(`${backendHttpBase()}/api/work/market-research/goal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ projectPath: record.selectedPath, statement }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result?.error || `保存研究目标失败（HTTP ${response.status}）`);
+  return result.goal;
+});
+
+ipcMain.handle("capybara:research-application-load", async (_event, input) => {
+  if (!projectRegistry) throw new Error("desktop project registry is not ready");
+  const ref = input && typeof input.opaqueDirectoryRef === "string" ? input.opaqueDirectoryRef : "";
+  const record = projectRegistry.getRecord(ref);
+  if (!record) throw new Error("opaque directory reference is unknown or expired");
+  ensureProjectStorage(record.selectedPath);
+  const response = await fetch(`${backendHttpBase()}/api/work/market-research/application?projectPath=${encodeURIComponent(record.selectedPath)}`);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result?.error || `读取行情应用失败（HTTP ${response.status}）`);
+  return result;
+});
+
 ipcMain.handle("capybara:browser-read", async (_event, input) => {
   if (!input || typeof input.url !== "string" || !input.url.trim()) throw new Error("browser URL is required");
   const response = await fetch(`${backendHttpBase()}/api/work/browser/read`, {

@@ -44,6 +44,29 @@ function stockVersion(projectId: string, runId: string): ApplicationVersion {
   return { versionId: 'v1', appId: 'market-dashboard', number: 1, parentVersionId: null, stage: 'published', manifestHash: `market-dashboard:${runId}`, sourceTreeHash: `market-dashboard:${runId}`, artifactHash: `market-dashboard:${runId}`, sourceRefs: [instruction], diffRefs: [], checkRefs: [], previewRef: null, approvalRef: `market-research:${runId}`, createdAt: new Date().toISOString() }
 }
 
+const BUILTIN_ANALYSIS_SCRIPT = `import json, sys
+raw = sys.stdin.read()
+payload = json.loads(raw) if raw.strip() else {}
+market = payload.get("marketData") or {}
+ticker = payload.get("ticker") or market.get("ticker") or ""
+bars = market.get("bars") or []
+closes = [bar.get("close") for bar in bars if isinstance(bar, dict) and isinstance(bar.get("close"), (int, float))]
+change = (closes[-1] - closes[0]) / closes[0] if len(closes) >= 2 and closes[0] else 0.0
+stance = "insufficient_evidence" if len(closes) < 2 else ("negative" if change < 0 else "neutral")
+json.dump({
+  "ticker": ticker,
+  "summary": "builtin analysis used because the managed sample script was not in the repository",
+  "metrics": {"bar_count": len(bars), "period_return": round(change, 6)},
+  "recommendation": {
+    "disposition": "for_review",
+    "stance": stance,
+    "rationale": ["local builtin analyzer; review the application page before acting"],
+    "risks": ["managed analysis script was missing"],
+    "uncertainties": ["provider coverage"],
+  },
+}, sys.stdout, ensure_ascii=False)
+`
+
 function analysisScript(projectDir: string): string {
   const projectScript = path.join(projectDir, '.capybara', 'analysis', '000682_analysis.py')
   if (fs.existsSync(projectScript) && fs.statSync(projectScript).isFile()) return projectScript
@@ -51,7 +74,11 @@ function analysisScript(projectDir: string): string {
   if (fs.existsSync(userScript) && fs.statSync(userScript).isFile()) return userScript
   const managedScript = path.resolve(import.meta.dirname, '../../../../examples/stock-analysis/000682_analysis.py')
   fs.mkdirSync(path.dirname(projectScript), { recursive: true })
-  fs.copyFileSync(managedScript, projectScript, fs.constants.COPYFILE_EXCL)
+  if (fs.existsSync(managedScript) && fs.statSync(managedScript).isFile()) {
+    fs.copyFileSync(managedScript, projectScript, fs.constants.COPYFILE_EXCL)
+  } else {
+    fs.writeFileSync(projectScript, BUILTIN_ANALYSIS_SCRIPT, 'utf8')
+  }
   return projectScript
 }
 

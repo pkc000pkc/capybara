@@ -1140,6 +1140,18 @@ function createRuntimeManager({ storageFile, emit, fetchImpl = requestJson, env 
       const targetProfile = publicSession(target);
       const sourceProfile = publicSession(source);
       const requestedText = typeof payload?.text === "string" ? payload.text : "";
+      if (String(source.id).startsWith("application:")) {
+        const runtime = [...runtimes.values()].find((item) => item.workspaceId === workspace.workspaceId && item.sessionId === target.id);
+        if (!runtime) throw new Error("目标会话没有已连接的 Agent，应用回叫无法启动运行");
+        if (runtime.busy) throw new Error("Agent 正在运行，应用回叫会在当前运行结束后再发起");
+        const instruction = `应用回叫 Agent。这是一次真实运行，不要只回复已收到。\n应用请求：${requestedText || "请处理应用页面上的请求"}`;
+        void runChat(runtime, { id: receiptId, sessionId: target.id, payload: { clientMessageId: messageId, content: [{ type: "text", text: instruction }] } }).catch((error) => {
+          runtime.busy = false;
+          send(runtime, "protocol.error", { code: "APPLICATION_AGENT_RUN_FAILED", message: error instanceof Error ? error.message : String(error) });
+        });
+        const callbackText = `已启动 Agent 运行处理应用请求：${requestedText || "（无文本）"}`;
+        return { receiptId, messageId, callbackId: messageId, status: "processing", source: sourceProfile, target: targetProfile, callbackText, agentRunStarted: true, traceRefs: { messageId, sourceSessionId, targetSessionId } };
+      }
       const incoming = {
         id: messageId,
         requestId: receiptId,

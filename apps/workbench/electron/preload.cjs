@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld("capybaraDesktop", {
   getProductCapabilityStatus: (input) => ipcRenderer.invoke("capybara:product-capability-status", input),
   runMarketResearch: (input) => ipcRenderer.invoke("capybara:market-research", input),
   loadMarketResearch: (input) => ipcRenderer.invoke("capybara:market-research-load", input),
+  setResearchGoal: (input) => ipcRenderer.invoke("capybara:research-goal-set", input),
+  loadResearchApplication: (input) => ipcRenderer.invoke("capybara:research-application-load", input),
   readBrowserPage: (input) => ipcRenderer.invoke("capybara:browser-read", input),
   openBrowserSession: (input) => ipcRenderer.invoke("capybara:browser-session-open", input),
   navigateBrowserSession: (input) => ipcRenderer.invoke("capybara:browser-session-navigate", input),
