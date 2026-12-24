@@ -8,41 +8,16 @@ description: Solve stateful AppWorld benchmark tasks through API discovery, auth
 ## Workflow
 
 1. Search the resource catalog for `AppWorld` and load the returned execution tool and this Skill.
-   If an independent read-only branch will be delegated, also search for and load the exact
-   `appworld:appworld_readonly_execute` resource before completing the discovery step. A search
-   hit alone does not activate a tool.
-2. Use the pre-bound `apis` object directly; never import it or inspect Python internals.
-3. Call API-document helpers with keyword arguments. Use
-   `show_api_descriptions(app_name="...")` to list one app and
-   `show_api_doc(app_name="...", api_name="...")` for an exact signature.
-4. Inspect only the relevant API descriptions and exact API documents. Combine related read-only
-   documentation calls into one execution when practical.
-5. Obtain account credentials through the Supervisor API when authentication is required.
-6. When `execute_workflow` is projected, combine a predictable chain of two or more
-   `appworld_execute` calls into one temporary workflow. Use direct `appworld_execute` for
-   discovery or when the next arguments depend on interpreting a result. Read-only child agents
-   may use `appworld_readonly_execute` for approved read APIs and cannot complete the task.
-7. Before any call that changes AppWorld state, compare the current instruction with the code that will run. Read-only inspection may happen before that comparison.
-8. Call the minimum application APIs needed to satisfy the instruction. Do not run a state change until the comparison matches.
-9. Read the affected state back and verify it against the same instruction requirements, not against the code's own condition.
-10. Call `apis.supervisor.complete_task()` for action tasks or `apis.supervisor.complete_task(answer=value)` for information tasks.
-11. Finish only after `appworld_execute` returns `completed: true`.
+   If an independent read-only branch will be delegated, also load `appworld:appworld_readonly_execute`.
+   A search hit alone does not activate a tool.
+2. Follow the project execution contract for API discovery, authentication, workflows, delegation, and completion.
+3. Before any call that changes AppWorld state, use the comparison section below. Read-only inspection may happen first.
+4. Call `apis.supervisor.complete_task()` for action tasks or `apis.supervisor.complete_task(answer=value)` for information tasks.
+5. Finish only after `appworld_execute` returns `completed: true`.
 
 ## Answer format
 
 When calling complete_task with an answer, submit only the value the instruction asks for—the number, name, list, or other result itself—not a prose explanation of how you got it. Working notes may go in prints or comments. Prefer a bare scalar or a simple {"answer":"<value>"} wrapper when that matches the asked form. When the instruction does not ask for a value, call complete_task() with no answer.
-
-## Reconstructing collection changes
-
-When a task describes changes in messages, notes, or search results, first build the complete
-desired collection from all relevant pages. Paginate explicitly until the source is exhausted,
-resolve every title to a stable ID, and write down the desired ID set before mutating. That
-desired set is still checked by the instruction comparison below. Do not mutate until the
-comparison matches. Read the current collection, compute exact `to_add` and `to_remove` sets,
-apply only those deltas, then read
-the collection again and compare the full stable-ID set. Repair any remaining delta and do not
-complete the task while a requested add or removal is missing, even if the mutation response says
-success.
 
 ## Do not improvise on the user’s content
 
@@ -99,9 +74,8 @@ When the instruction uses the words, read `and` as intersection, `or` as union, 
 - Never inspect task databases, host files, evaluator code, ground truth, or private metadata.
 - Never invent API names or parameters; inspect their documentation first.
 - Treat `show_api_doc` and other API-document helper parameters as keyword-only.
-- Avoid broad listings when a filtered API is available.
 - Do not change AppWorld state until the instruction comparison matches.
 - Do not retry a mutating call until its resulting state has been checked.
 - Keep printed output narrow enough to remain useful in context.
 
-Read [the API workflow reference](references/api-workflow.md) when API discovery, login, or completion semantics are unclear.
+Read [the API workflow reference](references/api-workflow.md) when the exact discovery, login, or completion call shape is unclear.

@@ -34,7 +34,7 @@ const ownPlaylistLibraryBlock = /^<!-- capybara:own-playlist-library -->\r?\n([\
 const quantityAnswerBlock = /^<!-- capybara:quantity-answer -->\r?\n([\s\S]*?)^<!-- \/capybara:quantity-answer -->\r?\n(?:\r?\n)?/gm
 const instructionComparisonBlock = /^<!-- capybara:instruction-comparison -->\r?\n([\s\S]*?)^<!-- \/capybara:instruction-comparison -->\r?\n(?:\r?\n)?/gm
 
-/** Keep AppWorld-only hints out of a prompt unless that run asked for them. */
+/** Keep AppWorld-only playlist and answer-format hints out of a prompt unless that run asked for them. */
 export function withOwnPlaylistLibrary(content: string, show: boolean): string {
   const keep = (_match: string, text: string) => show ? `${text}\n` : ''
   return content.replace(ownPlaylistLibraryBlock, keep).replace(quantityAnswerBlock, keep).replace(instructionComparisonBlock, keep)
@@ -147,12 +147,53 @@ export interface RuntimePromptState {
   showContextEditReceipts?: boolean
   showPlannedDiffs?: boolean
   humanInTheLoop?: boolean
-  /** AppWorld-only hints. Omitted or false leaves the playlist sentence and the instruction comparison out of the prompt. */
+  /** AppWorld-only hints. Omitted or false leaves the playlist sentence and the quantity-answer sentence out of the prompt. */
   ownPlaylistLibrary?: boolean
   allowedDecisions?: readonly RuntimeControlDecision[]
   hasCompletedActions?: boolean
   askUserTaskIds?: readonly string[]
   planProgressBinding?: PlanProgressBinding
+}
+
+/**
+ * Prompt-only stand-in for the host control schema. Validation still uses the full
+ * envelope schema. The short form keeps native tool calls and both accepted submission
+ * shapes: the status object, and ControlEnvelopeV2 for continue / finish / plan decisions.
+ */
+export function compactAppWorldOutputSchema(allowedDecisions?: readonly string[]): Record<string, unknown> {
+  const decisions = (allowedDecisions ?? ['continue', 'finish']).filter(decision => decision !== 'tool_call')
+  return {
+    note: 'Call tools on the native tool channel. This object is only for a turn with no tool call. Return one JSON object and no other text, with no Markdown fence.',
+    statusForm: {
+      status: 'running or completed',
+      content: 'Non-empty string. Use completed only after the requested work is verified. For AppWorld, appworld_execute must report completed true first.',
+    },
+    controlEnvelope: {
+      envelopeVersion: 2,
+      binding: 'Copy request_binding exactly.',
+      decision: decisions,
+      userMessage: 'String. continue uses an empty string. finish puts the user-facing result here.',
+      actions: [],
+      planProposal: decisions.includes('propose_plan')
+        ? 'Object {basePlanRevision, goal, tasks} for a new plan, otherwise null. Each task needs id, title, dependsOn, completionConditions, owner, capabilityIds, requiredActions, evidenceRefs, and status pending or completed.'
+        : null,
+      planAmendment: decisions.includes('propose_plan')
+        ? 'Object {basePlanRevision, addTasks or updateTasks} when amending an accepted plan, with planProposal null. Otherwise null.'
+        : null,
+      planProgress: decisions.includes('complete_plan_nodes')
+        ? 'Object {basePlanRevision, nodes:[{id, actionRefs, evidenceRefs}]} naming only active nodes. Otherwise null.'
+        : null,
+      candidateDiffs: [],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: decisions.includes('wait')
+        ? 'Object {reason, signalType, correlationIds, condition:{eventType}, deadlineRef} or null.'
+        : null,
+      completionCheck: 'null, except finish: {taskId, requiredEvidenceRefs, requiredActions, unresolvedUncertaintyIds, summary}. Copy taskId from the binding. Use [] when there are none.',
+      reasoningNextStep: 'A short string when decision is continue, otherwise null.',
+      rules: 'No extra top-level fields. Do not concatenate a second object.',
+    },
+  }
 }
 
 export function buildV2RuntimePrompt(state: RuntimePromptState): string {
@@ -166,8 +207,10 @@ export function buildV2RuntimePrompt(state: RuntimePromptState): string {
     : { available: false }
   const runtime = renderV2Prompt('runtime', {
     request_binding: state.binding,
-    output_schema: nativeControlEnvelopeSchema(state.allowedDecisions, state.hasCompletedActions, showFileQuotes, state.showPlannedDiffs,
-      state.askUserTaskIds, state.planProgressBinding, tasks.length ? state.binding.taskId : undefined, state.binding),
+    output_schema: state.ownPlaylistLibrary
+      ? compactAppWorldOutputSchema(state.allowedDecisions)
+      : nativeControlEnvelopeSchema(state.allowedDecisions, state.hasCompletedActions, showFileQuotes, state.showPlannedDiffs,
+        state.askUserTaskIds, state.planProgressBinding, tasks.length ? state.binding.taskId : undefined, state.binding),
     action_transport: 'provider-native',
     runtime_state: state.runtimeState ?? state.taskControl,
     capability_catalog: state.capabilityCatalog ?? [],

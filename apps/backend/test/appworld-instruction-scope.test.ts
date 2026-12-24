@@ -531,16 +531,20 @@ test('AppWorld guidance compares the current instruction with the code before mu
   const project = value('appworld_project_experience')
   const policy = value('execution_policy')
 
-  for (const text of [skill, workflow, main, harness, toolHarness, runtime, constitution, child, policy]) {
-    assert.match(text, comparison)
-  }
+  assert.match(skill, comparison)
+  assert.equal(skill.split('## Compare the instruction with the code before mutating').length, 2)
+  const notInThePrompt = [workflow, main, harness, toolHarness, runtime, constitution, child, policy]
+  for (const text of notInThePrompt) assert.doesNotMatch(text, comparison)
+  assert.doesNotMatch(main, /approved AppWorld experience|replay-verified run experience|appworld_project_experience|appworld_run_experience/)
+  assert.match(main, /harness\.name != "hook-authoring"/)
   assert.match(skill, /search only the user's own playlists/)
   assert.match(skill, /Distinguish looking up from acting/)
   assert.match(skill, /Quote: the instruction sentence/)
   assert.match(skill, /not from code comments/)
+  assert.match(skill, /read `and` as intersection, `or` as union/)
   assert.match(project, /`and` is intersection, `or` is union/)
   assert.match(project, /from the current instruction/)
-  assert.match(main, /read `and` as intersection, `or` as union/)
+  assert.doesNotMatch(main, /read `and` as intersection, `or` as union/)
   assert.match(extractor, /instructionDecisionBoundary/)
   assert.match(extractor, /stripStandingInstructionDecisions\(/)
   assert.match(correction, /which records to keep, which source to use/)
