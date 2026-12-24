@@ -1240,3 +1240,25 @@ test('Chat Completions protocol streams content and tool calls from SSE', async 
     assert.equal(result.usage?.totalTokens, 5)
   })
 })
+
+test('Chat Completions usage keeps parsed cache fields from the provider response', async () => {
+  await withApi(() => ({
+    model: 'glm-5.3-flash',
+    choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+    usage: {
+      prompt_tokens: 40,
+      completion_tokens: 3,
+      total_tokens: 43,
+      prompt_tokens_details: { cached_tokens: 28 },
+    },
+  }), async (baseUrl) => {
+    const service = createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    })
+    const result = await service.chat({ messages: [{ role: 'user', content: 'cache' }] })
+    assert.equal(result.usage?.inputTokens, 40)
+    assert.equal(result.usage?.cacheReadTokens, 28)
+    assert.equal(result.usage?.parsed?.prompt_tokens, 40)
+    assert.deepEqual(result.usage?.parsed?.prompt_tokens_details, { cached_tokens: 28 })
+  })
+})

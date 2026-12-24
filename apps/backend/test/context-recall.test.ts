@@ -203,15 +203,17 @@ test('a real model tool round recalls frozen project memory then applies an evid
       assert.ok(recalled!.hits.some((hit) => hit.body.includes('120')))
       assert.ok(recalled!.hits.some((hit) => hit.body.includes('125')))
       assert.equal(loop!.exportState().contextDocument!.information.length, 0, 'retrieval alone never promotes facts')
-      const contextBinding = JSON.parse(system.match(/<!-- capybara:context-binding data=(\{"scope":"session",[^\n]+?\}) -->/)![1]!)
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+      const contextBinding = JSON.parse(contextView.match(/<!-- capybara:context-binding data=(\{"scope":"session",[^\n]+?\}) -->/)![1]!)
       base.decision = 'propose_diff'
       base.candidateDiffs = recalled!.hits.filter((hit) => hit.body.includes('120') || hit.body.includes('125')).map((hit, index) => ({ ...contextBinding,
         candidateId: hit.candidateId!, target: { section: 'information', headingPath: ['召回依据'] },
         operation: 'add_entry', payload: { body: hit.body, evidenceRefs: hit.evidenceRefs }, idempotencyKey: `recalled-refund-diff-${index}` }))
     } else {
       assert.equal(requests.length, 3)
-      assert.match(system, /证据 B 记录 120 美元/)
-      assert.match(system, /证据 A 记录 125 美元/)
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /证据 B 记录 120 美元/)
+      assert.match(requestText, /证据 A 记录 125 美元/)
       base.decision = 'finish'; base.userMessage = '已找回并分别保留两方记录。'
       base.completionCheck = { taskId: binding.taskId, requiredActions: ['tool:recall_context'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '已验证召回及文档提交' }
     }

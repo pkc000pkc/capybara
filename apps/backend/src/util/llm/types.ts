@@ -30,6 +30,8 @@ export interface LlmUsage {
   outputTokens?: number
   totalTokens?: number
   cacheReadTokens?: number
+  /** Parsed provider usage object, kept so later totals can use whatever fields arrived. */
+  parsed?: Record<string, unknown>
 }
 
 export interface LlmRetryNotification {

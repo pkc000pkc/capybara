@@ -58,7 +58,7 @@ test('reflect invokes an independent readonly role and exposes guidance without 
   let mainCalls=0,auxCalls=0
   const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect')
     assert.ok(request.messages[0]!.content.includes('读取未找到真实原件'));assert.ok(request.messages[0]!.content.includes('"guidanceOnly":true'))
-    assert.equal(request.messages.filter(message=>message.role==='user').length,1);return control(request,'finish')},request=>{auxCalls++;return reflection(request)})
+    assert.equal(request.messages.filter(message=>message.role==='user'&&message.name!=='context_cache_update').length,1);return control(request,'finish')},request=>{auxCalls++;return reflection(request)})
   try{const done=f.until('completed');f.start();await done
     assert.equal(mainCalls,3);assert.equal(auxCalls,1)
     const state=f.loop.exportState();assert.equal(state.contextDocument!.information.length,0);assert.equal(state.projectContextDocument!.information.length,0)

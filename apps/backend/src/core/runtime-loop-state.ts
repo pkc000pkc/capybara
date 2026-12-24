@@ -177,6 +177,9 @@ export interface RuntimeLoopState {
   loopIteration?: number
   loopVariableBaseline?: RuntimeVariables
   runUsage: LlmUsage
+  contextCacheVariable?: import('#core/context-cache-assembly').ContextCacheVariable
+  cacheRequestDetails?: import('#core/cache-hit-measurement').CacheRequestDetail[]
+  cacheHitTotals?: import('#core/cache-hit-measurement').CacheHitTaskTotal[]
   contextDocument?: ContextDocument
   projectContextDocument?: ContextDocument
   projectContextDocumentReceipts?: Array<[string, ApplyReceipt]>

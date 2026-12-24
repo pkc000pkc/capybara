@@ -792,6 +792,12 @@ interface OpenAiResponse {
     prompt_tokens?: number
     completion_tokens?: number
     total_tokens?: number
+    cached_tokens?: number
+    prompt_cache_hit_tokens?: number
+    cache_read_input_tokens?: number
+    prompt_tokens_details?: {
+      cached_tokens?: number
+    }
   }
 }
 
@@ -818,6 +824,8 @@ interface ResponsesApiResponse {
     input_tokens?: number
     output_tokens?: number
     total_tokens?: number
+    cached_tokens?: number
+    cache_read_input_tokens?: number
     input_tokens_details?: {
       cached_tokens?: number
     }
@@ -853,22 +861,54 @@ function endpoint(baseUrl: string): string {
   return `${baseUrl.replace(/\/$/, '')}/chat/completions`
 }
 
+function parsedUsageRecord(usage: unknown): Record<string, unknown> | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined
+  return { ...(usage as Record<string, unknown>) }
+}
+
+function firstFiniteNumber(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return undefined
+}
+
+function nestedNumber(value: unknown, key: string): number | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return firstFiniteNumber((value as Record<string, unknown>)[key])
+}
+
 function usageFromResponse(usage: OpenAiResponse['usage']): LlmUsage | undefined {
   if (!usage) return undefined
+  const parsed = parsedUsageRecord(usage)
   return {
     inputTokens: usage.prompt_tokens,
     outputTokens: usage.completion_tokens,
     totalTokens: usage.total_tokens,
+    cacheReadTokens: firstFiniteNumber(
+      usage.prompt_tokens_details?.cached_tokens,
+      usage.cached_tokens,
+      usage.prompt_cache_hit_tokens,
+      usage.cache_read_input_tokens,
+    ),
+    ...(parsed ? { parsed } : {}),
   }
 }
 
 function usageFromResponsesApi(usage: ResponsesApiResponse['usage']): LlmUsage | undefined {
   if (!usage) return undefined
+  const parsed = parsedUsageRecord(usage)
   return {
     inputTokens: usage.input_tokens,
     outputTokens: usage.output_tokens,
     totalTokens: usage.total_tokens,
-    cacheReadTokens: usage.input_tokens_details?.cached_tokens,
+    cacheReadTokens: firstFiniteNumber(
+      usage.input_tokens_details?.cached_tokens,
+      usage.cached_tokens,
+      usage.cache_read_input_tokens,
+      nestedNumber(parsed?.input_tokens_details, 'cached_tokens'),
+    ),
+    ...(parsed ? { parsed } : {}),
   }
 }
 

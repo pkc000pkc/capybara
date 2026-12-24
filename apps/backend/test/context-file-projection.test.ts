@@ -454,8 +454,9 @@ test('partial file views survive reopening and restore the complete group when a
     assert.match(initial.messages[0]!.content, /`unresolved_lines`/)
     const evidenceRefs = (request: LlmChatRequest) => {
       const content = request.messages[0]!.content
-      const project = content.indexOf('# Project Context'), session = content.indexOf('# Session Context')
-      return [content.slice(project, session), content.slice(session)].flatMap(section =>
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? content
+      const project = contextView.indexOf('# Project Context'), session = contextView.indexOf('# Session Context')
+      return [contextView.slice(project, session), contextView.slice(session)].flatMap(section =>
         section.includes('<!-- capybara:entry-ref') ? readContextEntries(section).flatMap((entry: { evidence: Array<{ referenceId?: string; file?: string; line?: number }> }) => entry.evidence) : [])
     }
     const expectedLocations = originals.slice(0, 2).map(original => ({ referenceId: original.sourceArtifactId, file: original.message.toolCallId, line: 1 }))
@@ -704,7 +705,7 @@ test('main requests use one copy of real file results and reopening can page the
     assert.equal(JSON.parse(stored.rawContent!).result.content, text)
     assert.equal(actual.find(message => message.toolCallId === 'failed-read')!.content, failed.message.content)
     const candidate = state.contextDocument!.candidates.find(item => item.rawArtifactId === stored.sourceArtifactId)!
-    const reference = [...actual[0]!.content.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
+    const reference = [...actual.map((message) => message.content).join('\n').matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
       .map(match => JSON.parse(match[1]!))
       .find(item => item.id === candidate.id)
     assert.equal(reference?.body, 'tool_result')
@@ -807,7 +808,7 @@ test('file result duplication alone does not trigger an organizer call below the
     const history = new ContextHistory(loop.exportState().contextHistory)
     const measure = (messages: LlmMessage[]) => Math.ceil(JSON.stringify({ messages, tools: [] }).length / 4)
     const rawTokens = measure(history.project())
-    const projectedTokens = measure(requests[2]!.messages.slice(1))
+    const projectedTokens = measure(requests[2]!.messages.slice(1).filter((message) => message.name !== 'context_cache_update'))
     assert.ok(rawTokens > pressureThreshold, `raw history estimate ${rawTokens} must exceed the pressure threshold`)
     assert.ok(projectedTokens < pressureThreshold, `projected history estimate ${projectedTokens} must fit below the pressure threshold`)
     assert.equal(organizerRequests, 0)

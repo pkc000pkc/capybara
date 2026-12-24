@@ -105,6 +105,21 @@ import {
   type ResearchPageSpec,
 } from '#core/market-research-loop'
 import { writeResearchContextNote } from '#core/market-research-context'
+import {
+  CONTEXT_CACHE_UPDATE_MESSAGE_NAME,
+  compressContextCacheVariable,
+  contextCacheVariableSection,
+  emptyContextCacheVariable,
+  materializeContextCacheVariable,
+  replaceContextCacheVariableSection,
+  type ContextCacheVariable,
+} from '#core/context-cache-assembly'
+import {
+  parsedUsageRecord,
+  totalCacheHitAfterTask,
+  type CacheHitTaskTotal,
+  type CacheRequestDetail,
+} from '#core/cache-hit-measurement'
 import type { MarketResearchProviders } from '#core/market-research-service'
 import { createHttpReportProvider } from '#core/report-http-provider'
 import { ProjectArtifactIndex } from '#core/project-artifact-index'
@@ -727,6 +742,9 @@ export class RuntimeLoop extends Loop {
   private continuationRound = 0
   private assertExpressionRepairs = 0
   private runUsage: LlmUsage = {}
+  private contextCacheVariable: ContextCacheVariable = emptyContextCacheVariable()
+  private cacheRequestDetails: CacheRequestDetail[] = []
+  private cacheHitTotals: CacheHitTaskTotal[] = []
   private variables = { revision: 1, value: clone(INITIAL_VARIABLES) }
   private loopIteration = 0
   private loopVariableBaseline = clone(INITIAL_VARIABLES)
@@ -1438,6 +1456,9 @@ export class RuntimeLoop extends Loop {
       loopIteration: this.loopIteration,
       loopVariableBaseline: this.loopVariableBaseline,
       runUsage: this.runUsage,
+      contextCacheVariable: this.contextCacheVariable,
+      cacheRequestDetails: this.cacheRequestDetails,
+      cacheHitTotals: this.cacheHitTotals,
       ...(this.reflectionRecordId ? { reflectionRecordId: this.reflectionRecordId } : {}),
       ...(this.reflectionFailure ? { reflectionFailure: this.reflectionFailure } : {}),
       contextDocument: contextDocumentState.document,
@@ -1970,6 +1991,9 @@ export class RuntimeLoop extends Loop {
     this.assertExpressionRepairs = state.assertExpressionRepairs ?? 0
     this.loopIteration = state.loopIteration ?? 0
     this.runUsage = clone(state.runUsage)
+    this.contextCacheVariable = state.contextCacheVariable ? clone(state.contextCacheVariable) : emptyContextCacheVariable()
+    this.cacheRequestDetails = clone(state.cacheRequestDetails ?? [])
+    this.cacheHitTotals = clone(state.cacheHitTotals ?? [])
     this.reflectionRecordId = state.reflectionRecordId
     this.reflectionFailure = state.reflectionFailure
 
@@ -2667,6 +2691,9 @@ export class RuntimeLoop extends Loop {
   private emitRun(correlationId?: string): void {
     this.snapshotRevision += 1
     this.emit('run.state.changed', clone(this.run), correlationId)
+    if (['completed', 'failed', 'cancelled', 'interrupted'].includes(this.run.status)) {
+      this.finalizeCacheHitTotal(correlationId)
+    }
   }
 
   private waitBinding(): RuntimeRequestBinding {
@@ -3062,6 +3089,7 @@ export class RuntimeLoop extends Loop {
     this.continuationRound = 0
     this.assertExpressionRepairs = 0
     this.runUsage = {}
+    this.cacheRequestDetails = []
     this.loopIteration = 0
     const latestContext = this.pendingContextRevisionId ?? this.contextItems.at(-1)?.id
     if (latestContext) this.applyContextRevision(latestContext, correlationId)
@@ -5047,7 +5075,7 @@ export class RuntimeLoop extends Loop {
     if (!latestSequence || this.lastOrganizationAttemptSequence === latestSequence || this.pendingToolCalls.size || this.pendingWorkflowCalls.size) return
     const pending = this.contextHistory.pendingGroups()
     const minGroups = this.contextOrganization.minGroups ?? 8
-    const rawHistory = this.contextHistory.project()
+    const rawHistory = this.contextHistory.project().filter((message) => message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME)
     const pressureLimit = this.availableInputTokens() * 0.25
     const settings = this.projectResources.readSettings()
     const version = settings.context_organization_version
@@ -5639,11 +5667,8 @@ export class RuntimeLoop extends Loop {
     // an organizer attempt failed or a run was resumed from a stale view.
     // Project from ContextHistory so a failed follow-up organization cannot
     // re-expand the request with already-covered native tool transcripts.
-    const retainedHistory: LlmMessage[] = this.contextOrganization.enabled
-      ? this.contextHistory.project(missingExcerptArtifacts.size ? missingExcerptArtifacts : undefined)
-      : missingExcerptArtifacts.size ? this.contextHistory.project(missingExcerptArtifacts)
-        : this.llmMessages[0]?.role === 'system' ? this.llmMessages.slice(1) : this.llmMessages
-    const rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
+    let retainedHistory: LlmMessage[] = this.projectRequestHistory(missingExcerptArtifacts)
+    let rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
     if (previousModel?.detail?.outputRepair === true) {
       for (let index = retainedHistory.length - 1; index >= 0; index -= 1) {
         const question = retainedHistory[index]!
@@ -5834,9 +5859,86 @@ export class RuntimeLoop extends Loop {
       prefix = this.v2SystemPrompt('', requestBinding, capabilityProjection, fileHistory, editOutcomes, showNativeFileQuotes)
       assembled = fit()
     }
+    const liveContent = assembled.content
+    const organizationCovered = this.contextOrganization.enabled
+      ? this.contextHistory.coverageSnapshot().coveredThrough
+      : this.contextCacheVariable.coveredThrough
+    const historySize = this.contextOrganization.enabled ? this.contextHistory.size : this.contextCacheVariable.coveredThrough
+    const liveSectionForBudget = contextCacheVariableSection(assembled.content)
+    const pendingUpdate = this.contextCacheVariable.materialized && liveSectionForBudget && liveSectionForBudget !== this.contextCacheVariable.content
+      ? [{ role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: liveSectionForBudget }]
+      : []
+    const estimatedCacheInput = this.estimatedModelInputTokens(
+      [{ role: 'system', content: assembled.content }, ...assembled.skills.messages, ...pendingUpdate],
+      requestTools,
+    )
+    const cacheBudgetLimit = Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens)
+    const organizationFolded = organizationCovered > this.contextCacheVariable.coveredThrough
+    const legacyCompressionCount = this.contextOrganization.enabled ? 0 : this.runtimeCacheValue().compression_count
+    const legacyFolded = !this.contextOrganization.enabled
+      && this.contextCacheVariable.materialized
+      && legacyCompressionCount > this.contextCacheVariable.compressionCount
+    const budgetFolded = !this.contextOrganization.enabled
+      && this.contextCacheVariable.materialized
+      && estimatedCacheInput > Math.max(0, cacheBudgetLimit - 128)
+    if (organizationFolded || budgetFolded || legacyFolded) {
+      const coveredThrough = budgetFolded || legacyFolded ? Math.max(organizationCovered, historySize) : organizationCovered
+      const currentVariable = this.contextCacheVariable.materialized
+        ? this.contextCacheVariable
+        : materializeContextCacheVariable(this.contextCacheVariable, liveContent, this.contextCacheVariable.coveredThrough)
+      this.contextCacheVariable = compressContextCacheVariable(currentVariable, liveContent, coveredThrough, now())
+      this.createArtifact('context-diff', 'Context cache variable compressed', {
+        compressionCount: this.contextCacheVariable.compressionCount,
+        coveredThrough: this.contextCacheVariable.coveredThrough,
+        reason: organizationFolded ? 'history-fold' : 'budget',
+      }, correlationId)
+      retainedHistory = this.projectRequestHistory(missingExcerptArtifacts)
+      rawHistory = this.rebuildRawHistory(retainedHistory, previousModel, catalogCheckpoint)
+      assembled = fit()
+    }
+    if (!this.contextCacheVariable.materialized) {
+      this.contextCacheVariable = materializeContextCacheVariable(
+        this.contextCacheVariable,
+        assembled.content,
+        this.contextOrganization.enabled ? this.contextHistory.coverageSnapshot().coveredThrough : 0,
+      )
+    }
+    const liveVariableSection = contextCacheVariableSection(assembled.content)
+    assembled = {
+      ...assembled,
+      content: replaceContextCacheVariableSection(assembled.content, this.contextCacheVariable.content),
+    }
     if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
     const { project: projectProjection, session: v2Projection, skills: skillView } = assembled
-    const modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, skillView.messages, requestTools)
+    const requestHistory = skillView.messages.filter((message) => message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME)
+    if (liveVariableSection && liveVariableSection !== this.contextCacheVariable.content) {
+      const update = { role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: liveVariableSection }
+      const projectedWithUpdate = this.estimatedModelInputTokens(
+        [{ role: 'system', content: assembled.content }, ...requestHistory, update],
+        requestTools,
+      )
+      const requestLimit = Math.max(0, Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128)
+      if (projectedWithUpdate > requestLimit) {
+        this.contextCacheVariable = compressContextCacheVariable(
+          this.contextCacheVariable,
+          replaceContextCacheVariableSection(assembled.content, liveVariableSection),
+          this.contextCacheVariable.coveredThrough,
+          now(),
+        )
+        assembled = {
+          ...assembled,
+          content: replaceContextCacheVariableSection(assembled.content, this.contextCacheVariable.content),
+        }
+      } else {
+        let insertAt = requestHistory.length
+        if (insertAt > 0) {
+          insertAt -= 1
+          while (insertAt > 0 && requestHistory[insertAt]?.role === 'tool') insertAt -= 1
+        }
+        requestHistory.splice(insertAt, 0, update)
+      }
+    }
+    const modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
     const request: LlmChatRequest = {
       messages: modelMessages,
       tools: requestTools,
@@ -5950,10 +6052,10 @@ export class RuntimeLoop extends Loop {
         `model input requires ${estimatedInputTokens} tokens but the configured limit is ${maxTokens}; only builtin.cache is compressible`,
       )
     }
-    const actualSystem = request.messages.find((message) => message.role === 'system')?.content ?? ''
     const publications: ContextPublication[] = []
-    if (projectProjection && actualSystem.includes(projectProjection.markdown)) publications.push({ scope: 'project', state: this.projectContextDocumentEngine.exportState(), projection: projectProjection })
-    if (actualSystem.includes(v2Projection.markdown)) publications.push({ scope: 'session', state: this.contextDocumentEngine.exportState(), projection: v2Projection })
+    const outboundText = request.messages.map((message) => message.content).join('\n')
+    if (projectProjection && outboundText.includes(projectProjection.markdown)) publications.push({ scope: 'project', state: this.projectContextDocumentEngine.exportState(), projection: projectProjection })
+    if (outboundText.includes(v2Projection.markdown)) publications.push({ scope: 'session', state: this.contextDocumentEngine.exportState(), projection: v2Projection })
     const modelPublicationId = JSON.stringify([requestBinding.runId, requestBinding.requestId])
     this.persistPublishedProjections('model', modelPublicationId, publications)
     this.updateRuntimeStatus({ model: 'busy', activity: { phase: 'model_waiting', label: step.summary, startedAt: now() } }, correlationId)
@@ -8957,7 +9059,7 @@ export class RuntimeLoop extends Loop {
     const generation = this.generation
     const scope = binding?.scope ?? this.modelBudgetScope()
     const meter = this.modelMeter ??= new RuntimeModelMeter(this.projectDir)
-    return meter.wrap(base, {
+    return this.recordingLlm(role, meter.wrap(base, {
       scope, actorSessionId: binding?.actorSessionId ?? this.sessionId ?? scope.sessionId, requestId: binding?.requestId, role, limits: this.modelBudgetLimits,
       maxInputTokens: this.maxInputTokens, maxOutputTokens: this.reservedOutputTokens, contextWindowTokens: this.contextWindowTokens,
       countTokens: this.modelBudgetOptions?.countTokens,
@@ -8966,7 +9068,7 @@ export class RuntimeLoop extends Loop {
         this.childExecution?.assertAuthority()
         binding?.assertAuthority?.()
       },
-    })
+    }))
   }
 
   private contextProcessingLlm(fileDisposition = false, settings?: ProjectSettings): RuntimeLlm {
@@ -10165,6 +10267,125 @@ export class RuntimeLoop extends Loop {
       },
     }, correlationId)
     this.loopVariableBaseline = clone(this.variables.value)
+  }
+
+  private projectRequestHistory(missingExcerptArtifacts: ReadonlySet<string>): LlmMessage[] {
+    const coveredThrough = this.contextCacheVariable.coveredThrough
+    const projected = this.contextOrganization.enabled
+      ? this.contextHistory.project(missingExcerptArtifacts.size ? missingExcerptArtifacts : undefined, coveredThrough)
+      : missingExcerptArtifacts.size
+        ? this.contextHistory.project(missingExcerptArtifacts, coveredThrough)
+        : this.llmMessages[0]?.role === 'system' ? this.llmMessages.slice(1) : this.llmMessages
+    const history = this.contextOrganization.enabled || missingExcerptArtifacts.size
+      ? this.contextHistory.snapshot().messages
+      : []
+    const latestUser = [...history].reverse().find((entry) => entry.origin === 'user' && entry.message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME)
+    const retained = latestUser ? [latestUser] : []
+    const merged = [...projected]
+    for (const entry of retained) {
+      if (!merged.some((message) => message === entry.message || (message.role === entry.message.role && message.content === entry.message.content && message.name === entry.message.name))) {
+        merged.push(entry.message)
+      }
+    }
+    return merged.filter((message) => message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME)
+  }
+
+  private rebuildRawHistory(
+    retainedHistory: readonly LlmMessage[],
+    previousModel: TimelineStep | undefined,
+    catalogCheckpoint: unknown,
+  ): LlmMessage[] {
+    const rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
+    if (previousModel?.detail?.outputRepair === true) {
+      for (let index = retainedHistory.length - 1; index >= 0; index -= 1) {
+        const question = retainedHistory[index]!
+        if (question.name !== OUTPUT_REPAIR_MESSAGE_NAME || question.role !== 'user') continue
+        const prior = retainedHistory[index - 1]
+        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) rawHistory.push({ role: prior.role, content: prior.content })
+        rawHistory.push({ role: question.role, content: question.content })
+        break
+      }
+    }
+    if (catalogCheckpoint) rawHistory.push({ role: 'user',
+      content: `Catalog checkpoint. The exact match and its successful receipt are visible (${JSON.stringify(catalogCheckpoint)}). If the local task is satisfied, use finish with the result and this receipt. Keep a short userMessage for a simple lookup. If another item is needed, use continue and name it in reasoningNextStep.`,
+    })
+    return rawHistory
+  }
+
+  private recordingLlm(role: string, base: RuntimeLlm): RuntimeLlm {
+    const record = (response: LlmChatResponse | undefined, error?: unknown) => {
+      const config = base.getConfig()
+      const usage = response?.usage
+      const rawUsage = response?.raw && typeof response.raw === 'object' && response.raw !== null && 'usage' in response.raw
+        ? (response.raw as { usage?: unknown }).usage
+        : undefined
+      const failedUsage = error && typeof error === 'object' && error !== null && 'usage' in error
+        ? (error as { usage?: LlmUsage }).usage
+        : undefined
+      this.cacheRequestDetails.push({
+        id: `cache-detail-${randomUUID()}`,
+        runId: this.run.runId,
+        taskId: this.taskControl.taskId ?? null,
+        role,
+        provider: response?.provider ?? config.provider,
+        protocol: config.protocol,
+        model: response?.model ?? config.model,
+        recordedAt: now(),
+        status: error ? 'failed' : 'returned',
+        parsedUsage: parsedUsageRecord(rawUsage) ?? parsedUsageRecord(usage?.parsed) ?? parsedUsageRecord(usage) ?? parsedUsageRecord(failedUsage?.parsed) ?? parsedUsageRecord(failedUsage),
+        parsedResponseUsage: parsedUsageRecord(usage) ?? parsedUsageRecord(failedUsage),
+        ...(error ? { error: error instanceof Error ? error.message : String(error) } : {}),
+      })
+    }
+    return {
+      ...(base.admitsTransportAttempts ? { admitsTransportAttempts: true } : {}),
+      getConfig: () => base.getConfig(),
+      chat: async (request) => {
+        try {
+          const response = await base.chat(request)
+          record(response)
+          return response
+        } catch (error) {
+          record(undefined, error)
+          throw error
+        }
+      },
+      ...(base.stream ? {
+        stream: async (request: LlmChatRequest, onTextDelta: (delta: string) => void) => {
+          try {
+            const response = await base.stream!(request, onTextDelta)
+            record(response)
+            return response
+          } catch (error) {
+            record(undefined, error)
+            throw error
+          }
+        },
+      } : {}),
+    }
+  }
+
+  private finalizeCacheHitTotal(correlationId?: string): void {
+    const runId = this.run.runId
+    if (!runId) return
+    if (this.cacheHitTotals.some((item) => item.runId === runId && item.runStatus === this.run.status)) return
+    const total = totalCacheHitAfterTask({
+      runId,
+      taskId: this.taskControl.taskId ?? null,
+      runStatus: this.run.status,
+      completedAt: now(),
+      details: this.cacheRequestDetails,
+    })
+    this.cacheHitTotals = [...this.cacheHitTotals.filter((item) => item.runId !== runId), total]
+    this.createArtifact('hook-log', 'Cache hit total after task', toJsonValue(total), correlationId)
+  }
+
+  getCacheHitMeasurement(): { details: CacheRequestDetail[]; totals: CacheHitTaskTotal[]; variable: ContextCacheVariable } {
+    return {
+      details: clone(this.cacheRequestDetails),
+      totals: clone(this.cacheHitTotals),
+      variable: clone(this.contextCacheVariable),
+    }
   }
 
   private async compressRuntimeCacheBeforeModel(

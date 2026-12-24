@@ -249,7 +249,8 @@ test('the actual outbound model request is journaled with complete run/request i
     const binding = JSON.parse(match[0]), publicationId = JSON.stringify([binding.runId, binding.requestId])
     const publications = f.store.readPublications('journal-session').filter(p => p.channel === 'model' && p.publicationId === publicationId)
     assert.deepEqual(new Set(publications.map(p => p.scope)), new Set(['project', 'session']))
-    for (const p of publications) assert.ok(system.includes(p.projection.markdown), 'journal contains only the actual outbound document')
+    const outbound = request.messages.map((message) => message.content).join('\n')
+    for (const p of publications) assert.ok(outbound.includes(p.projection.markdown), 'journal contains only the actual outbound document')
     return { provider: 'custom', model: 'test', finishReason: 'stop', raw: {}, text: '{"status":"completed","content":"ok"}' }
   } }
   f = fixture(actor)

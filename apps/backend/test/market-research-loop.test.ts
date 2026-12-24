@@ -222,8 +222,8 @@ test('a later agent turn remembers the agreement and the application page follow
           }],
         }
       }
-      const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
-      assert.match(system, /下跌时在页面标注下跌/)
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /下跌时在页面标注下跌/)
       return ask(request)
     },
   }

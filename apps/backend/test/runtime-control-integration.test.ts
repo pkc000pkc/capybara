@@ -99,7 +99,8 @@ test('a planned document node offers a control carrier alongside its observation
       const system = request.messages[0]!.content
       const notice = calls === 2 ? /managed documents/ : /Batch rejected.*No call ran/
       assert.ok(request.messages.some(message => notice.test(message.content)))
-      const session = system.split('# Session Context')[1]!
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+      const session = contextView.split('# Session Context')[1]!
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
       const candidate = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
         .map(match => JSON.parse(match[1]!)).find(item => item.source.sourceId === 'planned-document-carrier')
@@ -607,7 +608,8 @@ for (const variant of ['exact', 'bounded', 'different-file', 'outside-range', 'c
         const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
         assert.equal(state.recentContextEdits, undefined)
       }
-      const session = request.messages[0]!.content.split('# Session Context')[1]!
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? request.messages[0]!.content
+      const session = contextView.split('# Session Context')[1]!
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
       const candidate = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
         .map(match => JSON.parse(match[1]!)).find(item => item.source.sourceId === 'settled-investigation')

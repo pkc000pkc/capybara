@@ -39,7 +39,8 @@ test('actual RuntimeLoop requests drive incremental document layout and preserve
     const round = calls - Number(submittedNativeEdit) - Number(submittedUnboundEvidence) - Number(submittedStaleHash) - Number(submittedStaleEditBinding)
     const system = request.messages[0]!.content
     const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
-    const session = system.slice(system.indexOf('# Session Context'))
+    const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+    const session = contextView.slice(contextView.indexOf('# Session Context'))
     const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
     const tree = readContextTree(session)
     assert.equal(tree.version, 2)
@@ -212,7 +213,8 @@ test('plan nodes finish with their original committed document edits after rollb
         const system = request.messages[0]!.content
         const binding: RuntimeRequestBinding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
         const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
-        const session = system.slice(system.indexOf('# Session Context'))
+        const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+        const session = contextView.slice(contextView.indexOf('# Session Context'))
         const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
         const { nodes } = readContextTree(session)
         const user = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
@@ -357,7 +359,9 @@ test('a chapter created in the current run stays addressable on the next bounded
     getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
     async chat(request) {
       calls++
-      const system = request.messages[0]!.content, session = system.slice(system.indexOf('# Session Context'))
+      const system = request.messages[0]!.content
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+      const session = contextView.slice(contextView.indexOf('# Session Context'))
       const binding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
       const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)

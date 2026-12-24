@@ -650,7 +650,8 @@ for (const transport of ['JSON', 'carrier'] as const) test(`a child can request 
           assert.equal(result(request, 'search_resources').results[0].id, 'project-files:read_file')
           assert.deepEqual(request.tools?.map(tool => tool.name), carrier ? ['submit_capybara_control'] : [])
           assert.equal(request.responseFormat, carrier ? 'text' : 'json')
-          assert.match(request.messages.at(carrier ? -2 : -1)!.content, /Catalog checkpoint.*call:child-original-search/)
+          const conversational = request.messages.filter(message => message.name !== 'context_cache_update')
+          assert.match(conversational.at(carrier ? -2 : -1)!.content, /Catalog checkpoint.*call:child-original-search/)
           return control(request, { decision: 'continue', reasoningNextStep: '仍需要列目录工具的正式注册 ID。' })
         case 3:
           assert.deepEqual(request.tools?.map(tool => tool.name), ['search_resources'])
@@ -662,7 +663,8 @@ for (const transport of ['JSON', 'carrier'] as const) test(`a child can request 
           assert.equal(calls, 5)
           assert.deepEqual(request.tools?.map(tool => tool.name), carrier ? ['submit_capybara_control'] : [])
           assert.equal(request.responseFormat, carrier ? 'text' : 'json')
-          assert.match(request.messages.at(carrier ? -2 : -1)!.content, /CHILD_CATALOG_SEARCH_REPEATED.*call:child-original-search/)
+          const repeated = request.messages.filter(message => message.name !== 'context_cache_update')
+          assert.match(repeated.at(carrier ? -2 : -1)!.content, /CHILD_CATALOG_SEARCH_REPEATED.*call:child-original-search/)
           assert.ok(request.messages.some(item => item.role === 'tool' && item.content.includes('call:child-original-search')))
           return control(request, { decision: 'finish', userMessage: '已核对文件工具的注册 ID。\n两项回执均可查看。', completionCheck: {
             taskId: binding(request).taskId, requiredActions: ['call:child-original-search', 'call:child-different-search'],

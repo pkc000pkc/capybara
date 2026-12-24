@@ -232,8 +232,9 @@ test('a configured classifier preserves a long read and avoids reclassifying ver
       }
       if (requests.length >= 6 && requests.length <= 8) {
         assert.deepEqual(request.tools, [])
-        assert.match(request.messages.at(-1)!.content, requests.length === 7 ? /finish referenced evidence IDs absent/ : /File evidence checkpoint/)
-        if (requests.length === 7) assert.equal(request.messages.at(-2)!.content, `${a}\n${b}`)
+        const conversational = request.messages.filter((message) => message.name !== 'context_cache_update')
+        assert.match(conversational.at(-1)!.content, requests.length === 7 ? /finish referenced evidence IDs absent/ : /File evidence checkpoint/)
+        if (requests.length === 7) assert.equal(conversational.at(-2)!.content, `${a}\n${b}`)
         const system = request.messages[0]!.content
         assert.ok(system.includes(a) && system.includes(b))
         const binding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
