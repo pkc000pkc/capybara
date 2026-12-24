@@ -17,5 +17,7 @@
 - `apps/workbench/test/application-agent-callback.test.cjs`：应用会话消息会启动模型运行，不再返回固定回执。
 - 凡是真正调用模型的测试，只从环境变量 `BIGMODEL_API_KEY` 读取智谱密钥，使用仓库已有的 `main-glm` 配置：`glm-5.3-flash`，`https://open.bigmodel.cn/api/paas/v4`。密钥不会写入代码、文档或日志。环境里没有这把密钥时，这些 live 测试跳过。
 - `glm-5.3-flash` 不能关闭思考。运行时对这类模型使用合法的 `reasoning_effort: low`，避免默认 `max` 思考把项目默认的 2000 输出额度用在可见工具调用和 JSON 信封之前。输出被截断时，运行时会要求模型重发完整结果，而不是把半截文本当成最终答复。
+- 工具轮之后，发给 GLM 的历史消息不能带 `content: null`，空的 assistant+tool_calls 会省略 content，并回传 `reasoning_content`。否则提供方会返回 HTTP 400 / 1214 `messages 参数非法`。
+- 若模型返回从 `binding` 开始、缺少 `envelopeVersion` 或空数组的 finish 对象，运行时会补成 ControlEnvelopeV2。`completionCheck.requiredEvidenceRefs` 里若误写了已完成的 `call:` 回执，且这些回执不是文档证据 ID，运行时会去掉它们；可见工具结果足够时可以用 `[]`。
 
 桌面壳里的整条点击验收需要单独做。后端和 IPC 测试覆盖闭环机制，但不能代替 Electron 窗口里的人工或脚本点击。

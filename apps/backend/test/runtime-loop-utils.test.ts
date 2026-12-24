@@ -199,6 +199,19 @@ test('runtime utility validates cache shape and parses model output', () => {
   assert.throws(() => parseModelOutput('{"status":"completed","content":""}'))
 })
 
+test('parseModelOutput accepts a GLM finish object that starts with binding', () => {
+  const parsed = parseModelOutput(JSON.stringify({
+    binding: { sessionId: 'session-1', taskId: 'task-1', runId: 'run-1', requestId: 'step-model-continuation-1', stateRevision: 1 },
+    decision: 'finish',
+    userMessage: '页面已按约定更新。',
+    completionCheck: { requiredEvidenceRefs: [], requiredActions: [], unresolvedUncertainties: [], verified: true, summary: '已完成' },
+  }))
+  assert.equal(parsed.status, 'completed')
+  assert.equal(parsed.envelope?.sourceV2?.envelopeVersion, 2)
+  assert.deepEqual(parsed.envelope?.sourceV2?.actions, [])
+  assert.deepEqual(parsed.envelope?.completionCheck?.requiredEvidenceRefs, [])
+})
+
 test('runtime utility only emits completed streamed content and detects divergence', () => {
   const deltas: string[] = []
   const stream = new ModelOutputStream((delta) => deltas.push(delta))

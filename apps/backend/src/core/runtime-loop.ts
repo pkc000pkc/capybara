@@ -712,6 +712,7 @@ export class RuntimeLoop extends Loop {
   private pauseCorrelationId?: string
   private readonly messages: ChatMessage[] = []
   private llmMessages: LlmMessage[] = []
+  private lastModelReasoningContent: string | undefined
   private pendingToolCalls = new Map<string, ToolCallRequest>()
   private pendingWorkflowCalls = new Map<string, ToolCallRequest>()
   /**
@@ -4967,6 +4968,15 @@ export class RuntimeLoop extends Loop {
     (entry) => this.projectContextStore.commits.appendMessage(sessionId, entry))
   }
 
+  private assistantHistoryMessage(response: LlmChatResponse, extra: Partial<LlmMessage> = {}): LlmMessage {
+    return {
+      role: 'assistant',
+      content: extra.content ?? response.text,
+      ...(extra.toolCalls ? { toolCalls: extra.toolCalls } : {}),
+      ...(response.reasoningContent ? { reasoningContent: response.reasoningContent } : {}),
+    }
+  }
+
   private appendRuntimeMessage(message: LlmMessage, origin: ContextHistoryMessage['origin'] = message.role === 'tool' ? 'tool' : message.role === 'user' ? 'runtime' : 'model', sourceArtifactId?: string): void {
     this.appendContextHistory(message, origin, sourceArtifactId)
     this.llmMessages.push(message)
@@ -5533,7 +5543,10 @@ export class RuntimeLoop extends Loop {
       ...(controlOnly || controlPlainResponse ? { controlOnlyRepair: true } : {}),
       ...(controlPlainResponse ? { controlPlainResponse: true } : {}) }
     diagnosticLog('model.output_repair', { attempt: repairs + 1, maxAttempts: limit, responseArtifactId })
-    if (responseText) this.appendRuntimeMessage({ role: 'assistant', name: OUTPUT_REPAIR_MESSAGE_NAME, content: responseText }, 'runtime')
+    if (responseText) this.appendRuntimeMessage({
+      role: 'assistant', name: OUTPUT_REPAIR_MESSAGE_NAME, content: responseText,
+      ...(this.lastModelReasoningContent ? { reasoningContent: this.lastModelReasoningContent } : {}),
+    }, 'runtime')
     this.appendRuntimeMessage({ role: 'user', name: OUTPUT_REPAIR_MESSAGE_NAME, content: repairPrompt }, 'runtime')
     this.continuationRound += 1
     this.publishRenderedMessages(correlationId)
@@ -5653,7 +5666,9 @@ export class RuntimeLoop extends Loop {
         const question = retainedHistory[index]!
         if (question.name !== OUTPUT_REPAIR_MESSAGE_NAME || question.role !== 'user') continue
         const prior = retainedHistory[index - 1]
-        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) rawHistory.push({ role: prior.role, content: prior.content })
+        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) {
+          rawHistory.push({ role: prior.role, content: prior.content, ...(prior.reasoningContent ? { reasoningContent: prior.reasoningContent } : {}) })
+        }
         rawHistory.push({ role: question.role, content: question.content })
         break
       }
@@ -6020,6 +6035,7 @@ export class RuntimeLoop extends Loop {
         response = await diagnosticContext.run({ runId: this.run.runId, stepId: step.id, requestArtifactId: requestArtifact.id }, async () => nativeStream
           ? await llm.stream!(request, (delta) => outputStream.push(delta))
           : await llm.chat(request))
+        this.lastModelReasoningContent = response.reasoningContent
         logLifecycle('completed')
       } catch (error) {
         logLifecycle(controller.signal.aborted ? 'cancelled' : 'failed')
@@ -6274,7 +6290,7 @@ export class RuntimeLoop extends Loop {
         }
       }
       this.toolRound += 1
-      this.appendRuntimeMessage({ role: 'assistant', content: response.text, toolCalls: calls })
+      this.appendRuntimeMessage(this.assistantHistoryMessage(response, { toolCalls: calls }))
       this.publishRenderedMessages(correlationId)
       this.insertToolRound(step.index, calls, correlationId, capabilityProjection)
       this.updateRuntimeStatus({ model: 'ready', queueDepth: calls.length }, correlationId)
@@ -6320,7 +6336,7 @@ export class RuntimeLoop extends Loop {
       const repairControlOnly = answerRepair || payloadRepair || extraFieldRepair || controlOnlyRequest || plainRepair
       const transport = repairControlOnly ? 'Return' : 'Use a native call for a projected tool, or return'
       if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !printedToolCalls && !prematureDraft ? response.text : '',
-        `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object matching the current schema and binding, without Markdown fences. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
+        `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object with envelopeVersion 2, the current binding, decision, userMessage, actions, planProposal, candidateDiffs, evidenceRequests, uncertainties, waitSpec and completionCheck, without Markdown fences. For finish, actions must be [] and completionCheck.requiredEvidenceRefs must use registered document evidence IDs or []. Do not put call: receipts in requiredEvidenceRefs. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
         if (catalogCheckpoint && controlCarrier && !plainRepair) step.detail = { ...step.detail, offerControlCarrier: true }
         return
       }
@@ -6606,10 +6622,17 @@ export class RuntimeLoop extends Loop {
           if (repaired && controlCarrier) step.detail = { ...step.detail, offerControlCarrier: true }
           return repaired
         }
+        const completedActions = this.completedRuntimeActionKeys()
+        const citedActionReceipts = completionCheck.requiredEvidenceRefs.filter((id) =>
+          this.missingCompletionEvidence([id]).length > 0 && completedActions.has(id))
+        if (citedActionReceipts.length > 0) {
+          completionCheck.requiredEvidenceRefs = completionCheck.requiredEvidenceRefs.filter((id) => !citedActionReceipts.includes(id))
+          if (source?.completionCheck) source.completionCheck.requiredEvidenceRefs = [...completionCheck.requiredEvidenceRefs]
+        }
         const missingEvidence = this.missingCompletionEvidence(completionCheck.requiredEvidenceRefs)
         if (missingEvidence.length > 0) {
           if (source && missingEvidence.every(id => !this.taskControl.requiredEvidenceRefs.includes(id))
-            && repairFinish('The last finish referenced evidence IDs absent from the current documents. If the visible sources support the draft answer, keep it and repair the finish with the current request_binding. Use only registered evidence IDs in requiredEvidenceRefs, or [] when the visible receipts suffice. Preserve accepted obligations.')) return
+            && repairFinish('The last finish referenced evidence IDs absent from the current documents. If the visible sources support the draft answer, keep it and repair the finish with the current request_binding. Use only registered evidence IDs in requiredEvidenceRefs, or [] when the visible receipts suffice. Do not put call: receipts in requiredEvidenceRefs. Preserve accepted obligations.')) return
           throw new RuntimeStageError(
             'model_protocol',
             'RUNTIME_ENVELOPE_EVIDENCE_MISSING',
@@ -6703,7 +6726,7 @@ export class RuntimeLoop extends Loop {
           arguments: action.arguments,
         }))
         this.toolRound += 1
-        this.appendRuntimeMessage({ role: 'assistant', content: response.text, toolCalls: envelopeCalls })
+        this.appendRuntimeMessage(this.assistantHistoryMessage(response, { toolCalls: envelopeCalls }))
         this.publishRenderedMessages(correlationId)
         this.insertToolRound(step.index, envelopeCalls, correlationId, capabilityProjection)
         this.updateRuntimeStatus({ model: 'ready', queueDepth: envelopeCalls.length }, correlationId)
@@ -6751,7 +6774,7 @@ export class RuntimeLoop extends Loop {
       // Repeat only conversational text or a reasoning checkpoint in model history.
       const historyText = !control ? response.text : control.decision === 'ask_user' ? output.content
         : control.decision === 'continue' ? control.reasoningNextStep : undefined
-      if (historyText?.trim()) this.appendRuntimeMessage({ role: 'assistant', content: historyText }, control ? 'runtime' : 'model')
+      if (historyText?.trim()) this.appendRuntimeMessage(this.assistantHistoryMessage(response, { content: historyText }), control ? 'runtime' : 'model')
       this.publishRenderedMessages(correlationId)
       this.insertContinuation(step.index, correlationId)
       const branchPaused = this.taskControl.branchBlocks?.length && !hasRunnableBranch(this.taskControl)
@@ -6765,7 +6788,7 @@ export class RuntimeLoop extends Loop {
       return
     }
     if (nativeStream) outputStream.finish(output)
-    this.appendRuntimeMessage({ role: 'assistant', content: output.content })
+    this.appendRuntimeMessage(this.assistantHistoryMessage(response, { content: output.content }))
     this.publishRenderedMessages(correlationId)
     try {
       await this.completeAssistant(

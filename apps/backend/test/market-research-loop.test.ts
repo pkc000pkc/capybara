@@ -241,6 +241,66 @@ test('a truncated GLM-style response is repaired and the research loop still set
   }
 })
 
+test('a GLM-style finish can settle after citing tool receipts as evidence', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      if (last?.role === 'tool') {
+        const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        assert.ok(match)
+        const binding = JSON.parse(match[0]) as RuntimeRequestBinding
+        return {
+          provider: 'custom',
+          model: 'glm-5.3-flash',
+          finishReason: 'stop',
+          raw: {},
+          text: JSON.stringify({
+            binding,
+            decision: 'finish',
+            userMessage: '已按约定更新行情应用页面。',
+            completionCheck: {
+              taskId: binding.taskId,
+              requiredEvidenceRefs: ['call:shape-research-finish'],
+              requiredActions: [],
+              unresolvedUncertaintyIds: [],
+              summary: '应用已写出页面',
+            },
+          }),
+        }
+      }
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+      }, 'shape-research-finish')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 15_000, 'GLM-style finish did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-finish-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-finish-message'), 1)
+    await settled
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /下跌/)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a later agent turn remembers the agreement and the application page follows it', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)

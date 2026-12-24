@@ -1047,6 +1047,50 @@ test('Chat Completions forwards explicit reasoning controls for provider-compati
   assert.deepEqual(requestBody.thinking, { type: 'enabled' })
 })
 
+test('Chat Completions keeps GLM-5.3 tool-call history legal and returns reasoning_content', async () => {
+  const bodies: any[] = []
+  await withApi((body) => {
+    bodies.push(body)
+    if (bodies.length === 1) {
+      return {
+        model: body.model,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            content: null,
+            reasoning_content: 'need the research tool',
+            tool_calls: [{ id: 'call_shape', type: 'function', function: { name: 'update_research_application', arguments: '{}' } }],
+          },
+        }],
+      }
+    }
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}', reasoning_content: 'done' } }] }
+  }, async (baseUrl) => {
+    const service = createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    })
+    const first = await service.chat({
+      messages: [{ role: 'user', content: 'shape the app' }],
+      tools: [{ name: 'update_research_application', description: 'Shape.', parameters: { type: 'object' } }],
+    })
+    assert.equal(first.reasoningContent, 'need the research tool')
+    await service.chat({
+      messages: [
+        { role: 'user', content: 'shape the app' },
+        { role: 'assistant', content: '', reasoningContent: first.reasoningContent, toolCalls: first.toolCalls },
+        { role: 'tool', toolCallId: 'call_shape', content: '' },
+      ],
+    })
+  })
+  const followUp = bodies[1]
+  const assistant = followUp.messages.find((message: { role: string }) => message.role === 'assistant')
+  assert.equal(assistant.content, undefined)
+  assert.equal(assistant.reasoning_content, 'need the research tool')
+  assert.equal(assistant.name, undefined)
+  assert.equal(followUp.messages.find((message: { role: string }) => message.role === 'tool').content, '{}')
+  assert.equal(followUp.messages.some((message: { content: unknown }) => message.content === null), false)
+})
+
 test('Chat Completions keeps GLM-5.3-flash thinking legal and uses low effort by default', async () => {
   let requestBody: any
   await withApi((body, path) => {
