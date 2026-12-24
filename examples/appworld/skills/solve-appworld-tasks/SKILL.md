@@ -56,10 +56,6 @@ Do not create, add, merge, or otherwise invent new content just to make a lookup
 
 A create or add is allowed only if the instruction asks to create or add, or if a create API is the normal way to carry out an instructed send or payment. Verify the relevant fields from documented APIs before deciding.
 
-## Own playlists
-
-When the user asks to find, search, or play a playlist and does not specifically ask to search public playlists or other people's playlists, search only the user's own playlists. Do not search or pick from public or shared playlists. If the instruction explicitly asks for public, shared, or other people's playlists, this limit does not apply.
-
 ## Compare the instruction with the code before mutating
 
 Read-only inspection may happen first. Use it to learn which documented fields can supply a fact. Inspection does not change what the instruction requires.
@@ -91,7 +87,7 @@ If the code fails to run, repair only the error that blocks execution. Do not ch
 
 This comparison does not depend on a fixed list of task types. A new wording in the instruction is still a requirement, and the code must implement that sentence.
 
-When the instruction uses the words, read `and` as intersection, `or` as union, and `at least` or `at most` as inclusive. When Own playlists limits the search to the user's own library, that limit is the range in this comparison.
+When the instruction uses the words, read `and` as intersection, `or` as union, and `at least` or `at most` as inclusive.
 
 ## Constraints
 

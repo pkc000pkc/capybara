@@ -154,7 +154,6 @@ const instructionDecisionBoundary = [
   "Conditions, ranges, sources, and what stays unchanged come only from the current task instruction.",
   "Operational methods may stay: API discovery, login, pagination, not printing credentials, rereading after mutation, and not blindly repeating non-idempotent writes.",
   "When the current instruction uses the words, read and as intersection, or as union, and at least or at most as inclusive.",
-  "Playlists stay in the user's own library unless the current instruction asks for public or other people's playlists.",
 ].join(" ");
 
 function stripStandingInstructionDecisions(value) {
