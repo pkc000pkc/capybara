@@ -517,6 +517,19 @@ const STAGE_OUTPUT_BUDGETS: Readonly<Record<RuntimeExecutionState['phase'], numb
   blocked: 4_096,
 }
 
+function normalizeResearchAgreements(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('[')) return value
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((item) => typeof item === 'string' && item.trim())) return parsed
+  } catch {
+    return value
+  }
+  return value
+}
+
 function compactSystemPrefixForWindow(prefix: string): string {
   return prefix.replace(/--- harness: [^\n]+ ---\n[\s\S]*?(?=\n--- harness: |\nAvailable skills:|$)/g, (block) => {
     const name = block.match(/--- harness: ([^\n]+)/)?.[1] ?? 'harness'
@@ -5346,9 +5359,25 @@ export class RuntimeLoop extends Loop {
     )
     if (this.contextOrganization.enabled) {
       const complete = [system, ...groups.flat()]
-      if (this.estimatedModelInputTokens(complete, tools) > maxTokens) throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
-        { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
-      return complete
+      if (this.estimatedModelInputTokens(complete, tools) <= maxTokens) return complete
+      // Original observations stay in context history. The outbound request keeps
+      // the newest groups that fit so a later research turn can continue.
+      const selected: LlmMessage[] = []
+      for (let index = groups.length - 1; index >= 0; index -= 1) {
+        const group = groups[index] ?? []
+        const candidate = [...group, ...selected]
+        if (this.estimatedModelInputTokens([system, ...candidate], tools) > maxTokens) break
+        selected.unshift(...group)
+      }
+      const latestUser = [...history].reverse().find((message) => message.role === 'user' && !message.name)
+      if (latestUser && !selected.includes(latestUser) && this.estimatedModelInputTokens([system, latestUser, ...selected], tools) <= maxTokens) {
+        selected.unshift(latestUser)
+      }
+      if (selected.length === 0 || this.estimatedModelInputTokens([system, ...selected], tools) > maxTokens) {
+        throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
+          { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
+      }
+      return [system, ...selected]
     }
     let boundedSystem = system
     if (this.estimatedModelInputTokens([boundedSystem], tools) > maxTokens) {
@@ -14448,7 +14477,7 @@ export class RuntimeLoop extends Loop {
       if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && item.trim())) throw new Error(`update_research_application ${name} must be non-empty strings`)
       return value.map((item) => item.trim())
     }
-    const agreements = stringList(args.agreements, 'agreements')
+    const agreements = stringList(normalizeResearchAgreements(args.agreements), 'agreements')
     const rules = stringList(args.rules, 'rules')
     let pages: ResearchPageSpec[] | undefined
     if (args.pages !== undefined) {

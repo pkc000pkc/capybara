@@ -731,6 +731,133 @@ test('a research finish without status settles after the page and agreement are 
   }
 })
 
+test('a remember-agreement turn accepts JSON-encoded agreements and stays within the history budget', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let mainCount = 0
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const organized = organizeResearchHistory(request)
+      if (organized) return organized
+      mainCount += 1
+      if (mainCount === 1) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{
+            id: 'shape-research-app',
+            name: 'update_research_application',
+            arguments: {
+              goal: '研究 000682 近一个月量价',
+              agreements: ['下跌时在页面标注下跌'],
+              pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+            },
+          }],
+        }
+      }
+      if (mainCount === 2) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', finishReason: 'stop', raw: {},
+          text: JSON.stringify({
+            decision: 'finish', userMessage: '页面已更新。',
+            completionCheck: { requiredActions: ['call:shape-research-app'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], blocking: false },
+          }),
+        }
+      }
+      if (mainCount === 3) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{ id: 'agree-json', name: 'update_research_application', arguments: { agreements: '["下跌时在页面标注下跌"]' } }],
+        }
+      }
+      if (mainCount === 4) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{ id: 'agree-json-en', name: 'update_research_application', arguments: { agreements: '["Mark decline on page when price falls"]' } }],
+        }
+      }
+      if (mainCount === 5) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{ id: 'agree-invalid', name: 'update_research_application', arguments: { agreements: '下跌时在页面标注下跌' } }],
+        }
+      }
+      if (mainCount < 14 && request.tools?.some((tool) => tool.name === 'search_resources')) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{ id: `search-${mainCount}`, name: 'search_resources', arguments: { query: `research-${mainCount}`, kinds: ['tool'], limit: 2 } }],
+        }
+      }
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /下跌时在页面标注下跌/)
+      assert.match(requestText, /agreements must be non-empty strings/)
+      return {
+        provider: 'custom', model: 'glm-5.3-flash', finishReason: 'stop', raw: {},
+        text: JSON.stringify({
+          binding: researchBinding(request), decision: 'finish', userMessage: '仍记得下跌时在页面标注下跌。',
+          completionCheck: { requiredActions: [], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], blocking: false },
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project, sessionId: 'research-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  const waitForSettled = (label: string) => new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} did not settle: ${JSON.stringify(loop.exportState().snapshot.run)}`)), 20_000)
+    const unsubscribe = loop.onEvent((event) => {
+      if (event.type !== 'run.state.changed') return
+      if (event.payload.status === 'failed') {
+        clearTimeout(timer)
+        unsubscribe()
+        reject(new Error(event.payload.failure?.message ?? `${label} failed`))
+      } else if (event.payload.status === 'paused' || event.payload.status === 'completed') {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve(event.payload.status)
+      }
+    })
+  })
+  try {
+    const firstSettled = waitForSettled('research write')
+    loop.validate({
+      version: 1, kind: 'command', id: 'research-json-write', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:00:00.000Z',
+      payload: { clientMessageId: 'research-json-write-client', content: [{ type: 'text', text: '请按我的研究目标更新行情应用。' }], autoStart: true },
+    } as ClientCommand)
+    loop.execute({
+      version: 1, kind: 'command', id: 'research-json-write', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:00:00.000Z',
+      payload: { clientMessageId: 'research-json-write-client', content: [{ type: 'text', text: '请按我的研究目标更新行情应用。' }], autoStart: true },
+    } as ClientCommand, 1)
+    assert.equal(await firstSettled, 'completed')
+    const followSettled = waitForSettled('remember agreement')
+    const follow = {
+      version: 1, kind: 'command', id: 'research-json-remember', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:01:00.000Z',
+      payload: { clientMessageId: 'research-json-remember-client', content: [{ type: 'text', text: '还记得上次约定吗？请继续按约定维护应用页面。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(follow)
+    loop.execute(follow, 2)
+    assert.equal(await followSettled, 'completed')
+    const page = fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+    assert.match(page, /000682/)
+    assert.match(page, /下跌/)
+    const agreements = loadResearchGoal(project)?.agreements.map((item) => item.text) ?? []
+    assert.equal(agreements.includes('下跌时在页面标注下跌'), true)
+    assert.equal(agreements.includes('Mark decline on page when price falls'), true)
+    const measurement = loop.getCacheHitMeasurement()
+    assert.ok(measurement.details.length >= 1)
+    assert.equal(measurement.totals.at(-1)?.runStatus, 'completed')
+    assert.equal(fs.existsSync(path.join(project, '.capybara/cache-measurement.json')), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 function ask(request: LlmChatRequest): LlmChatResponse {
   const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
