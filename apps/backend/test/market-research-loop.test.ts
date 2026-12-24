@@ -505,6 +505,120 @@ test('default budget research continues after a serialized request would exceed 
   }
 })
 
+test('default budget research stays inside a provider-like token window and finishes the remember turn', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  let mainCount = 0
+  const providerLike = (text: string) => {
+    let ascii = 0
+    let wide = 0
+    for (const character of text) {
+      if ((character.codePointAt(0) ?? 0) > 127) wide += 1
+      else ascii += 1
+    }
+    return Math.ceil(wide + ascii / 3)
+  }
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(request)
+      const like = providerLike(JSON.stringify({ messages: request.messages, tools: request.tools }))
+      assert.ok(like <= 14_000, `provider-like input ${like} exceeds the default window allowance`)
+      if (request.messages[0]?.content.includes('# Project Context')) assert.equal(request.reasoningEffort, 'low')
+      const organized = organizeResearchHistory(request)
+      if (organized) return organized
+      mainCount += 1
+      if (mainCount === 1) {
+        return {
+          provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'tool_calls', raw: {},
+          usage: { inputTokens: like, outputTokens: 40, totalTokens: like + 40, cacheReadTokens: 0 },
+          toolCalls: [{
+            id: 'shape-research-app',
+            name: 'update_research_application',
+            arguments: {
+              goal: '研究 000682 近一个月量价',
+              agreements: ['下跌时在页面标注下跌'],
+              pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+            },
+          }],
+        }
+      }
+      const current = researchBinding(request)
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /下跌时在页面标注下跌/)
+      if (mainCount === 2) return ask(request)
+      return {
+        provider: 'custom', model: 'glm-5.3-flash', finishReason: 'stop', raw: {},
+        usage: { inputTokens: like, outputTokens: 30, totalTokens: like + 30, cacheReadTokens: 0 },
+        text: JSON.stringify({
+          envelopeVersion: 2, binding: current, decision: 'finish', userMessage: '仍记得下跌时在页面标注下跌。',
+          actions: [], candidateDiffs: [], evidenceRequests: [], uncertainties: [], planProposal: null, waitSpec: null,
+          completionCheck: { taskId: current.taskId, requiredActions: [], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '记得约定' },
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project, sessionId: 'research-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  const waitForSettled = (label: string) => new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} did not settle: ${JSON.stringify(loop.exportState().snapshot.run)}`)), 20_000)
+    const unsubscribe = loop.onEvent((event) => {
+      if (event.type !== 'run.state.changed') return
+      if (event.payload.status === 'failed') {
+        clearTimeout(timer)
+        unsubscribe()
+        reject(new Error(event.payload.failure?.message ?? `${label} failed`))
+      } else if (event.payload.status === 'paused' || event.payload.status === 'completed') {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve(event.payload.status)
+      }
+    })
+  })
+  try {
+    const firstSettled = waitForSettled('research write')
+    const first = {
+      version: 1, kind: 'command', id: 'research-provider-write', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:00:00.000Z',
+      payload: { clientMessageId: 'research-provider-write-client', content: [{ type: 'text', text: '请按我的研究目标更新行情应用。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(first)
+    loop.execute(first, 1)
+    assert.equal(await firstSettled, 'paused')
+    const page = fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+    assert.match(page, /000682/)
+    assert.match(page, /下跌/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '下跌时在页面标注下跌'), true)
+    const followSettled = waitForSettled('remember agreement')
+    const follow = {
+      version: 1, kind: 'command', id: 'research-provider-remember', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:01:00.000Z',
+      payload: { clientMessageId: 'research-provider-remember-client', content: [{ type: 'text', text: '请确认是否还记得下跌时在页面标注下跌。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(follow)
+    loop.execute(follow, 2)
+    assert.equal(await followSettled, 'completed')
+    const mainRequests = requests.filter((request) => request.messages[0]?.content.includes('# Project Context'))
+    assert.ok(mainRequests.length >= 3)
+    const firstPrefix = mainRequests[0]!.messages[0]!.content.slice(0, mainRequests[0]!.messages[0]!.content.indexOf('# Project Context'))
+    for (const request of mainRequests.slice(1)) {
+      assert.equal(request.messages[0]!.content.slice(0, request.messages[0]!.content.indexOf('# Project Context')), firstPrefix)
+    }
+    const measurement = loop.getCacheHitMeasurement()
+    assert.ok(measurement.details.length >= 3)
+    assert.ok(measurement.details.every((detail) => detail.status === 'returned'))
+    assert.equal(measurement.totals.at(-1)?.runStatus, 'completed')
+    assert.equal(fs.existsSync(path.join(project, '.capybara/cache-measurement.json')), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 function ask(request: LlmChatRequest): LlmChatResponse {
   const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)

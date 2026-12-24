@@ -517,6 +517,26 @@ const STAGE_OUTPUT_BUDGETS: Readonly<Record<RuntimeExecutionState['phase'], numb
   blocked: 4_096,
 }
 
+function compactSystemPrefixForWindow(prefix: string): string {
+  return prefix.replace(/--- harness: [^\n]+ ---\n[\s\S]*?(?=\n--- harness: |\nAvailable skills:|$)/g, (block) => {
+    const name = block.match(/--- harness: ([^\n]+)/)?.[1] ?? 'harness'
+    const harnessName = name.replace(/\s*---\s*$/, '')
+    return `--- harness: ${harnessName} ---\n[harness text omitted to fit the context window]\n`
+  })
+}
+
+function estimateProviderInputTokens(serialized: string): number {
+  let ascii = 0
+  let wide = 0
+  for (const character of serialized) {
+    if ((character.codePointAt(0) ?? 0) > 127) wide += 1
+    else ascii += 1
+  }
+  // GLM counts CJK near one token per character. ASCII JSON is closer to
+  // one token per three characters than the local length/4 heuristic.
+  return Math.ceil(wide + ascii / 3)
+}
+
 function compactToolSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactToolSchema)
   if (!value || typeof value !== 'object') return value
@@ -752,6 +772,8 @@ export class RuntimeLoop extends Loop {
   private cacheRequestDetails: CacheRequestDetail[] = []
   private cacheHitTotals: CacheHitTaskTotal[] = []
   private latestRuntimeCachePayload: Record<string, unknown> | undefined
+  private providerInputTokenRatio = 1
+  private lastOutboundProviderEstimate = 0
   private variables = { revision: 1, value: clone(INITIAL_VARIABLES) }
   private loopIteration = 0
   private loopVariableBaseline = clone(INITIAL_VARIABLES)
@@ -6003,7 +6025,10 @@ export class RuntimeLoop extends Loop {
     if (assembled.missingRequired && this.contextCacheVariable.materialized) {
       this.contextCacheVariable = compressContextCacheVariable(
         this.contextCacheVariable,
-        replaceContextCacheSystem(livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
         this.contextCacheVariable.coveredThrough,
         now(),
       )
@@ -6029,7 +6054,9 @@ export class RuntimeLoop extends Loop {
     }
     const runtimeStateMessage = this.runtimeCacheStateMessage()
     if (runtimeStateMessage) appendCacheMessage(runtimeStateMessage)
-    const prefixUpdate = contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefixSection)
+    const prefixUpdate = this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]')
+      ? undefined
+      : contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefixSection)
     if (prefixUpdate) {
       appendCacheMessage({ role: 'user', name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: prefixUpdate })
     }
@@ -6043,7 +6070,10 @@ export class RuntimeLoop extends Loop {
       if (projectedWithUpdate > requestLimit) {
         this.contextCacheVariable = compressContextCacheVariable(
           this.contextCacheVariable,
-          replaceContextCacheSystem(livePrefixSection, liveVariableSection),
+          replaceContextCacheSystem(
+            this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+            liveVariableSection,
+          ),
           this.contextCacheVariable.coveredThrough,
           now(),
         )
@@ -6059,7 +6089,10 @@ export class RuntimeLoop extends Loop {
     if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit) {
       this.contextCacheVariable = compressContextCacheVariable(
         this.contextCacheVariable,
-        replaceContextCacheSystem(livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
         this.contextCacheVariable.coveredThrough,
         now(),
       )
@@ -6108,7 +6141,10 @@ export class RuntimeLoop extends Loop {
       && this.contextCacheVariable.materialized) {
       this.contextCacheVariable = compressContextCacheVariable(
         this.contextCacheVariable,
-        replaceContextCacheSystem(livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
         this.contextCacheVariable.coveredThrough,
         now(),
       )
@@ -6132,32 +6168,31 @@ export class RuntimeLoop extends Loop {
     const responseFormat = forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json'
     const outboundLimit = Math.max(0, Math.min(this.maxInputTokens, this.contextWindowTokens - outputBudget))
     const outboundTokens = () => this.measureOutboundInputTokens(modelMessages, requestTools, responseFormat, outputBudget)
-    if (outboundTokens() > outboundLimit && requestTools.length > 0) {
-      requestTools = requestTools.map(tool => ({
-        ...tool,
-        description: tool.description.length <= 160 ? tool.description : `${tool.description.slice(0, 144)}…`,
-        parameters: compactToolSchema(tool.parameters) as typeof tool.parameters,
-      }))
+    const rebuildOutbound = () => {
       modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
     }
-    if (outboundTokens() > outboundLimit
-      && this.latestRuntimeCachePayload?.runtime_state && typeof this.latestRuntimeCachePayload.runtime_state === 'object'
-      && this.latestRuntimeCachePayload.runtime_state !== null
-      && 'semantic' in (this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>)) {
-      const state = this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>
-      this.latestRuntimeCachePayload = {
-        ...this.latestRuntimeCachePayload,
-        runtime_state: { ...state, semantic: semanticRuntimeProjection(this.semanticState, 400) },
+    const glmWindow = /glm-/i.test(llmConfig.model)
+    const initiallyOverProviderWindow = glmWindow && outboundTokens() > outboundLimit
+    // Local character estimates can stay under the allowance while the provider
+    // counts the same Chinese-heavy request over the window. Compact until the
+    // provider-oriented estimate fits. Prefix rewrite stays reserved for compression.
+    for (let step = 0; step < 4 && outboundTokens() > outboundLimit; step++) {
+      if (requestTools.length > 0) {
+        requestTools = requestTools.map(tool => ({
+          ...tool,
+          description: tool.description.length <= 96 ? tool.description : `${tool.description.slice(0, 80)}…`,
+          parameters: compactToolSchema(tool.parameters) as typeof tool.parameters,
+        }))
+        rebuildOutbound()
+        if (outboundTokens() <= outboundLimit) break
       }
+      this.compactRuntimeCachePayloadForWindow()
       const shortened = this.runtimeCacheStateMessage()
       const runtimeIndex = requestHistory.findIndex(message => message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME)
       if (shortened && runtimeIndex >= 0) requestHistory[runtimeIndex] = shortened
-      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
-    }
-    if (outboundTokens() > outboundLimit && this.contextCacheVariable.materialized) {
-      // Admission counts the serialized request. Compact appended updates by
-      // compressing the cache variable; the frozen prefix stays unless that
-      // compression rewrites the whole variable.
+      rebuildOutbound()
+      if (outboundTokens() <= outboundLimit) break
+      if (!this.contextCacheVariable.materialized) break
       this.contextCacheVariable = compressContextCacheVariable(
         this.contextCacheVariable,
         replaceContextCacheSystem(this.contextCacheVariable.prefix || livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
@@ -6179,13 +6214,43 @@ export class RuntimeLoop extends Loop {
       ))
       const compactedRuntime = this.runtimeCacheStateMessage()
       if (compactedRuntime) appendCacheMessage(compactedRuntime)
-      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+      rebuildOutbound()
     }
+    if (this.contextCacheVariable.materialized && (
+      outboundTokens() > outboundLimit
+      || initiallyOverProviderWindow
+      || this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]')
+    )) {
+      const compactedPrefix = compactSystemPrefixForWindow(this.contextCacheVariable.prefix || livePrefixSection)
+      if (compactedPrefix !== this.contextCacheVariable.prefix) {
+        this.contextCacheVariable = compressContextCacheVariable(
+          this.contextCacheVariable,
+          replaceContextCacheSystem(compactedPrefix, this.contextCacheVariable.content),
+          this.contextCacheVariable.coveredThrough,
+          now(),
+        )
+      }
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      rebuildOutbound()
+    }
+    if (glmWindow && outboundTokens() > outboundLimit && requestTools.length > 0) {
+      requestTools = requestTools.map(tool => ({
+        ...tool,
+        description: tool.description.slice(0, 48),
+        parameters: { type: 'object', additionalProperties: true },
+      }))
+      rebuildOutbound()
+    }
+    this.lastOutboundProviderEstimate = outboundTokens()
     const request: LlmChatRequest = {
       messages: modelMessages,
       tools: requestTools,
       responseFormat,
       maxTokens: outputBudget,
+      ...( /glm-5\.[34]/i.test(llmConfig.model) ? { reasoningEffort: 'low' as const } : {}),
       ...(this.sessionId
         ? {
             clientMetadata: {
@@ -6421,6 +6486,12 @@ export class RuntimeLoop extends Loop {
           utilization: Math.min(response.usage.inputTokens / maxTokens, 1),
         },
       }, correlationId)
+      if (this.lastOutboundProviderEstimate > 0) {
+        this.providerInputTokenRatio = Math.max(
+          this.providerInputTokenRatio,
+          response.usage.inputTokens / this.lastOutboundProviderEstimate,
+        )
+      }
     }
     const responseArtifact = this.createArtifact(
       'model-response',
@@ -11722,11 +11793,34 @@ export class RuntimeLoop extends Loop {
       serializedBody,
       maxOutputTokens: maxTokens,
     })
-    return Math.max(
+    const providerLike = /glm-/i.test(config.model) ? estimateProviderInputTokens(serializedBody) : 0
+    return Math.ceil(Math.max(
       measured ?? 0,
       Math.ceil(serializedBody.length / 4),
       this.estimatedModelInputTokens(messages, tools),
-    )
+      providerLike,
+    ) * this.providerInputTokenRatio)
+  }
+
+  private compactRuntimeCachePayloadForWindow(): void {
+    if (!this.latestRuntimeCachePayload) return
+    const payload = this.latestRuntimeCachePayload
+    const state = payload.runtime_state
+    const compactState = state && typeof state === 'object'
+      ? Object.fromEntries(Object.entries(state as Record<string, unknown>).filter(([key]) => (
+        ['phase', 'task', 'budget', 'semantic', 'allowedDecisions', 'activeTaskIds'].includes(key)
+      )))
+      : state
+    this.latestRuntimeCachePayload = {
+      request_binding: payload.request_binding,
+      output_schema: 'Return one ControlEnvelopeV2 JSON object for the current binding.',
+      runtime_state: compactState && typeof compactState === 'object'
+        ? { ...(compactState as Record<string, unknown>), semantic: semanticRuntimeProjection(this.semanticState, 200) }
+        : compactState,
+      active_runtime_prompt: typeof payload.active_runtime_prompt === 'string'
+        ? payload.active_runtime_prompt.slice(0, 800)
+        : payload.active_runtime_prompt,
+    }
   }
 
   private llmConfigFingerprint(

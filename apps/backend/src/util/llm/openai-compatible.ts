@@ -1165,6 +1165,8 @@ function responsesRequestBody(
         }
       : { temperature: request.temperature }),
     max_output_tokens: request.maxTokens,
+    ...(request.reasoningEffort !== undefined ? { reasoning_effort: request.reasoningEffort } : {}),
+    ...(request.thinking !== undefined ? { thinking: request.thinking } : {}),
     store: false,
     stream,
   }
