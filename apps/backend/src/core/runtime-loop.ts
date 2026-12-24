@@ -5276,14 +5276,16 @@ export class RuntimeLoop extends Loop {
 
     // Keep a small safety margin between history selection and the hard
     // request guard after the complete request envelope is serialized.
-    const maxTokens = Math.max(
-      0,
-      Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 512,
-    )
+    const availableTokens = Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens)
+    const organizationMaxTokens = Math.max(0, availableTokens - 128)
+    // Bounding may compact history, so it keeps a larger serialization reserve
+    // than the uncovered-history check. The default window still rejects a
+    // request whose serialized body exceeds the available input budget.
+    const maxTokens = Math.max(0, availableTokens - 512)
     if (this.contextOrganization.enabled) {
       const complete = [system, ...groups.flat()]
-      if (this.estimatedModelInputTokens(complete, tools) > maxTokens) throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
-        { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
+      if (this.estimatedModelInputTokens(complete, tools) > organizationMaxTokens) throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
+        { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens: organizationMaxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
       return complete
     }
     let boundedSystem = system

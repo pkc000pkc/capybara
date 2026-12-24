@@ -345,6 +345,7 @@ const CONTROL_DECISIONS = new Set(['continue', 'propose_plan', 'resume_plan', 'c
 /** GLM often returns a finish object that starts with binding and omits envelopeVersion or empty arrays. */
 function coercePartialControlEnvelopeV2(value: Record<string, unknown>): Record<string, unknown> {
   if (value.status !== undefined || value.content !== undefined) return value
+  if (value.envelopeVersion !== undefined) return value
   if (!isObject(value.binding) || typeof value.decision !== 'string' || !CONTROL_DECISIONS.has(value.decision)) return value
   const next: Record<string, unknown> = { ...value, envelopeVersion: 2 }
   if (!Array.isArray(next.actions)) next.actions = []
