@@ -6781,10 +6781,12 @@ export class RuntimeLoop extends Loop {
       try {
         this.handleV2EnvelopeControl(output.envelope, correlationId, capabilityProjection)
       } catch (error) {
-        if (source && error instanceof RuntimeStageError && ['RUNTIME_BRANCH_NOT_ACTIVE', 'WAIT_SIGNAL_RESERVED_EVENT', 'WAIT_RUNTIME_BINDING_UNKNOWN', 'CHILD_PLAN_WAIT_BINDING_MISMATCH'].includes(error.code)) {
+        if (source && error instanceof RuntimeStageError && ['RUNTIME_BRANCH_NOT_ACTIVE', 'WAIT_SIGNAL_RESERVED_EVENT', 'WAIT_RUNTIME_BINDING_UNKNOWN', 'CHILD_PLAN_WAIT_BINDING_MISMATCH', 'WAIT_RUNTIME_EVENT_UNSUPPORTED'].includes(error.code)) {
           this.taskControl = taskBeforeObligations
           const advice = error.code === 'WAIT_SIGNAL_RESERVED_EVENT'
             ? 'The host already owns the human or evidence subscription. Keep the existing block. Continue independent work, or propose_plan with actual receipts for completed nodes. The host pauses when no independent work remains.'
+            : error.code === 'WAIT_RUNTIME_EVENT_UNSUPPORTED'
+              ? 'This wait event is not supported. If the application page is already written, finish with the current receipts. Otherwise wait only for a supported event: deadline with the deadlineRef from create_wait_deadline, child.status, child.completed, child.ready, or process.status.'
             : error.code === 'WAIT_RUNTIME_BINDING_UNKNOWN' || error.code === 'CHILD_PLAN_WAIT_BINDING_MISMATCH'
               ? 'Use correlationIds for one event type from the current run. For child.ready copy only the child waitRef and bind its own planTaskId. Keep already registered human or evidence blocks separate. A child showing waiting with inputRequestId needs a separate decision from the parent.'
               : 'A node in runtime_state.branchBlocks already has its pending request. Keep it and advance a node from execution.activeTaskIds using the current tools or verify it with existing receipts. Bind a new control action only to the unblocked node that actually needs it.'
@@ -8706,6 +8708,13 @@ export class RuntimeLoop extends Loop {
       if ([BRANCH_HUMAN_REPLY, BRANCH_EVIDENCE].includes(spec.condition?.eventType ?? '')) {
         throw new RuntimeStageError('model_protocol', 'WAIT_SIGNAL_RESERVED_EVENT', 'human and evidence subscriptions are registered by the host', true)
       }
+      if (spec.signalType === 'runtime' && spec.condition?.eventType === 'runtime/deadline') {
+        if (!spec.deadlineRef) {
+          throw new RuntimeStageError('model_protocol', 'WAIT_RUNTIME_EVENT_UNSUPPORTED', 'runtime/deadline waits require the deadlineRef returned by create_wait_deadline', true)
+        }
+        spec.condition = { eventType: 'deadline' }
+        spec.correlationIds = [spec.deadlineRef]
+      }
       store.validateSpec(binding, spec)
       if (spec.signalType === 'tool') {
         const known = new Set(this.timeline.filter(step => step.type === 'tool').map(step => step.detail?.callId).filter((id): id is string => typeof id === 'string'))
@@ -8722,7 +8731,9 @@ export class RuntimeLoop extends Loop {
           || !name || !projection.bindings.some(tool => tool.name === name)) throw new Error('MCP_WAIT_OPERATION_UNAVAILABLE')
       } else if (spec.signalType === 'runtime' && spec.condition.eventType !== 'deadline') {
         const { eventType } = spec.condition
-        if (!['child.status', 'child.completed', 'child.ready', 'process.status'].includes(eventType)) throw new Error('WAIT_RUNTIME_EVENT_UNSUPPORTED')
+        if (!['child.status', 'child.completed', 'child.ready', 'process.status'].includes(eventType)) {
+          throw new RuntimeStageError('model_protocol', 'WAIT_RUNTIME_EVENT_UNSUPPORTED', `runtime wait event ${eventType} is not supported`, true)
+        }
         const activity = this.runtimeActivityState.snapshot()
         const refs = eventType === 'process.status' ? activity.processes.items.filter(item => item.runId === this.run.runId).map(item => item.id)
           : activity.children.items.filter(item => item.parentRunId === this.run.runId).map(item => eventType === 'child.ready' ? item.waitRef : item.id)
