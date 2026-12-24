@@ -6128,11 +6128,63 @@ export class RuntimeLoop extends Loop {
       const compactedRuntime = this.runtimeCacheStateMessage()
       if (compactedRuntime) appendCacheMessage(compactedRuntime)
     }
-    const modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    let modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    const responseFormat = forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json'
+    const outboundLimit = Math.max(0, Math.min(this.maxInputTokens, this.contextWindowTokens - outputBudget))
+    const outboundTokens = () => this.measureOutboundInputTokens(modelMessages, requestTools, responseFormat, outputBudget)
+    if (outboundTokens() > outboundLimit && requestTools.length > 0) {
+      requestTools = requestTools.map(tool => ({
+        ...tool,
+        description: tool.description.length <= 160 ? tool.description : `${tool.description.slice(0, 144)}…`,
+        parameters: compactToolSchema(tool.parameters) as typeof tool.parameters,
+      }))
+      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    }
+    if (outboundTokens() > outboundLimit
+      && this.latestRuntimeCachePayload?.runtime_state && typeof this.latestRuntimeCachePayload.runtime_state === 'object'
+      && this.latestRuntimeCachePayload.runtime_state !== null
+      && 'semantic' in (this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>)) {
+      const state = this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>
+      this.latestRuntimeCachePayload = {
+        ...this.latestRuntimeCachePayload,
+        runtime_state: { ...state, semantic: semanticRuntimeProjection(this.semanticState, 400) },
+      }
+      const shortened = this.runtimeCacheStateMessage()
+      const runtimeIndex = requestHistory.findIndex(message => message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME)
+      if (shortened && runtimeIndex >= 0) requestHistory[runtimeIndex] = shortened
+      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    }
+    if (outboundTokens() > outboundLimit && this.contextCacheVariable.materialized) {
+      // Admission counts the serialized request. Compact appended updates by
+      // compressing the cache variable; the frozen prefix stays unless that
+      // compression rewrites the whole variable.
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(this.contextCacheVariable.prefix || livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
+      projectProjection = assembled.project
+      v2Projection = assembled.session
+      skillView = assembled.skills
+      requestHistory = skillView.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      ))
+      const compactedRuntime = this.runtimeCacheStateMessage()
+      if (compactedRuntime) appendCacheMessage(compactedRuntime)
+      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    }
     const request: LlmChatRequest = {
       messages: modelMessages,
       tools: requestTools,
-      responseFormat: forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json',
+      responseFormat,
       maxTokens: outputBudget,
       ...(this.sessionId
         ? {
@@ -11653,6 +11705,28 @@ export class RuntimeLoop extends Loop {
     tools: readonly LlmToolDefinition[] = this.modelToolDefinitions(),
   ): number {
     return Math.ceil(JSON.stringify({ messages, tools }).length / 4)
+  }
+
+  private measureOutboundInputTokens(
+    messages: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    responseFormat: LlmChatRequest['responseFormat'],
+    maxTokens: number,
+  ): number {
+    const config = this.llm.getConfig()
+    const serializedBody = JSON.stringify({ messages, tools, responseFormat, maxTokens })
+    const measured = this.modelBudgetOptions?.countTokens?.({
+      provider: config.provider,
+      protocol: config.protocol,
+      model: config.model,
+      serializedBody,
+      maxOutputTokens: maxTokens,
+    })
+    return Math.max(
+      measured ?? 0,
+      Math.ceil(serializedBody.length / 4),
+      this.estimatedModelInputTokens(messages, tools),
+    )
   }
 
   private llmConfigFingerprint(
