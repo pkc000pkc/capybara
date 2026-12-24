@@ -78,7 +78,7 @@ test('external child host rejects action mode, identity mismatches, and oversize
 })
 
 function runtimeBinding(request: LlmChatRequest): { sessionId: string; taskId: string; runId: string; requestId: string } {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^\"]+","runId":"[^\"]+","requestId":"[^\"]+","taskId":"[^\"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^\"]+","runId":"[^\"]+","requestId":"[^\"]+","taskId":"[^\"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
   return JSON.parse(match[0])
 }

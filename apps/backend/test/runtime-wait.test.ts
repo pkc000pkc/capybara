@@ -13,7 +13,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding, ServerEve
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match); return JSON.parse(match[0])
 }
 function reply(request: LlmChatRequest, fields: Partial<ControlEnvelopeV2>): LlmChatResponse {
@@ -78,7 +78,7 @@ test('a host-clock deadline resumes with timed_out and never claims business suc
       return reply(request, { decision: 'wait', waitSpec: { reason: '等待观察窗口结束', signalType: 'runtime', correlationIds: [result.deadlineRef], condition: { eventType: 'deadline' }, deadlineRef: result.deadlineRef } })
     }
     assert.ok(Date.now() >= expiresAt)
-    assert.ok(request.messages[0]!.content.includes('timed_out'))
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('timed_out'))
     return finish(request)
   })
   try {
@@ -296,7 +296,7 @@ test('all unexpired host deadlines remain visible beyond the old three-item proj
     const result = JSON.parse(request.messages.filter(message => message.role === 'tool' && message.name === 'create_wait_deadline').at(-1)!.content)
     assert.equal(result.ok, true)
     ids.push(result.result.deadlineRef)
-    for (const id of ids) assert.ok(request.messages[0]!.content.includes(id), `missing live host deadline ${id}`)
+    for (const id of ids) assert.ok(request.messages.map(message => message.content).join('\n').includes(id), `missing live host deadline ${id}`)
     assert.equal(f.loop.exportState().snapshot.waits!.deadlines.length, 5)
     return finish(request)
   })

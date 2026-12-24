@@ -15,7 +15,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding } from '#p
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request:LlmChatRequest):RuntimeRequestBinding {
-  const match=request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match=[...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match);return JSON.parse(match[0])
 }
 function control(request:LlmChatRequest,decision:'reflect'|'finish'|'ask_user'):LlmChatResponse {
@@ -25,11 +25,11 @@ function control(request:LlmChatRequest,decision:'reflect'|'finish'|'ask_user'):
   return{provider:'custom',model:'main-test',raw:{},text:JSON.stringify(value)}
 }
 function failedRead():LlmChatResponse{return{provider:'custom',model:'main-test',raw:{},text:'',toolCalls:[{id:'missing-original',name:'read_runtime_artifact',arguments:{artifact_id:'does-not-exist'}}]}}
-function reflectionView(request:LlmChatRequest):any{return JSON.parse(request.messages[0]!.content.split('\n').find(line=>line.startsWith('{"taskId":'))!).reflection}
+function reflectionView(request:LlmChatRequest):any{return JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line=>line.startsWith('{"taskId":')).at(-1)!).reflection}
 function reflection(request:LlmChatRequest,change:Record<string,unknown>={}):LlmChatResponse{
   assert.equal(request.tools,undefined)
   assert.equal(request.clientMetadata!.sessionId,'reflection-session')
-  const lines=request.messages[0]!.content.split('\n')
+  const lines=request.messages.map(message => message.content).join('\n').split('\n')
   const header=JSON.parse(lines.find(line=>line.startsWith('{"reflectionVersion":1,"snapshotId":'))!)
   const data=JSON.parse(lines.find(line=>line.startsWith('{"goal":'))!)
   const failure=data.sources.find((source:{kind:string})=>source.kind==='failed-step')
@@ -57,8 +57,8 @@ function fixture(main:(request:LlmChatRequest)=>LlmChatResponse|Promise<LlmChatR
 test('reflect invokes an independent readonly role and exposes guidance without changing facts or raw history',async()=>{
   let mainCalls=0,auxCalls=0
   const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect')
-    assert.ok(request.messages[0]!.content.includes('读取未找到真实原件'));assert.ok(request.messages[0]!.content.includes('"guidanceOnly":true'))
-    assert.equal(request.messages.filter(message=>message.role==='user'&&message.name!=='context_cache_update').length,1);return control(request,'finish')},request=>{auxCalls++;return reflection(request)})
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('读取未找到真实原件'));assert.ok(request.messages.map(message => message.content).join('\n').includes('"guidanceOnly":true'))
+    assert.equal(request.messages.filter(message=>message.role==='user'&&message.name!=='context_cache_update'&&message.name!=='runtime_state').length,1);return control(request,'finish')},request=>{auxCalls++;return reflection(request)})
   try{const done=f.until('completed');f.start();await done
     assert.equal(mainCalls,3);assert.equal(auxCalls,1)
     const state=f.loop.exportState();assert.equal(state.contextDocument!.information.length,0);assert.equal(state.projectContextDocument!.information.length,0)
@@ -73,7 +73,7 @@ test('reflect invokes an independent readonly role and exposes guidance without 
 test('reflection rejects invented source references and preserves the failed response as a source',async()=>{
   let mainCalls=0,auxCalls=0
   const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect')
-    assert.ok(request.messages[0]!.content.includes('REFLECTION_SOURCE_UNKNOWN'));return control(request,'finish')},request=>{auxCalls++;return reflection(request,{diagnosis:[{statement:'凭空归因。',sourceRefs:['not-provided']}]})})
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('REFLECTION_SOURCE_UNKNOWN'));return control(request,'finish')},request=>{auxCalls++;return reflection(request,{diagnosis:[{statement:'凭空归因。',sourceRefs:['not-provided']}]})})
   try{const done=f.until('completed');f.start();await done;assert.equal(auxCalls,1)
     const db=f.db();try{const record=JSON.parse((db.prepare('SELECT state_json FROM runtime_auxiliary_calls').get() as {state_json:string}).state_json)
       assert.equal(record.status,'failed');assert.equal(record.consumption.decision,'failed');assert.match(record.response.text,/not-provided/)
@@ -84,13 +84,13 @@ test('reflection rejects invented source references and preserves the failed res
 
 test('reflection without real failure evidence does not call an auxiliary model',async()=>{
   let mainCalls=0,auxCalls=0
-  const f=fixture(request=>{if(++mainCalls===1)return control(request,'reflect');assert.ok(request.messages[0]!.content.includes('REFLECTION_FAILURE_EVIDENCE_REQUIRED'));return control(request,'ask_user')},async()=>{auxCalls++;throw new Error('must not invoke')})
+  const f=fixture(request=>{if(++mainCalls===1)return control(request,'reflect');assert.ok(request.messages.map(message => message.content).join('\n').includes('REFLECTION_FAILURE_EVIDENCE_REQUIRED'));return control(request,'ask_user')},async()=>{auxCalls++;throw new Error('must not invoke')})
   try{const paused=f.until('paused');f.start();await paused;assert.equal(auxCalls,0);assert.ok(f.loop.exportState().reflectionFailure)}finally{f.close()}
 })
 
 test('a reflection reservation fault is visible to the main role and prevents its provider call',async()=>{
   let mainCalls=0,auxCalls=0
-  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages[0]!.content.includes('REFLECTION_RESERVATION_FAULT'));return control(request,'finish')},async()=>{auxCalls++;throw new Error('must not invoke')})
+  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages.map(message => message.content).join('\n').includes('REFLECTION_RESERVATION_FAULT'));return control(request,'finish')},async()=>{auxCalls++;throw new Error('must not invoke')})
   const store=new RuntimeAuxiliaryStore(f.root);store.close();const db=f.db()
   try{db.exec("CREATE TRIGGER fail_reflection BEFORE INSERT ON runtime_auxiliary_calls BEGIN SELECT RAISE(ABORT,'REFLECTION_RESERVATION_FAULT'); END")
     const done=f.until('completed');f.start();await done;assert.equal(auxCalls,0);assert.equal((db.prepare('SELECT COUNT(*) AS n FROM runtime_auxiliary_calls').get() as {n:number}).n,0)
@@ -99,7 +99,7 @@ test('a reflection reservation fault is visible to the main role and prevents it
 
 test('a concurrent project update makes reflection stale and never applies its suggestions',async()=>{
   let mainCalls=0
-  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages[0]!.content.includes('"decision":"stale"'));assert.ok(!request.messages[0]!.content.includes('先取得有效原件引用。'));return control(request,'finish')},request=>{
+  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages.map(message => message.content).join('\n').includes('"decision":"stale"'));assert.ok(!request.messages.map(message => message.content).join('\n').includes('先取得有效原件引用。'));return control(request,'finish')},request=>{
     const writer=new ProjectContextStore(f.root,f.root,'test')
     try{const engine=writer.load(),revision=engine.snapshot().revision;engine.observe({candidate:{source:{actor:'user',sourceId:'concurrent-user-note',capturedAt:new Date().toISOString()},rawArtifactId:'concurrent-user-note',normalizedContent:'并发增加的待审核项目材料。'},evidence:{kind:'message',referenceId:'concurrent-user-note'}});writer.save(engine,revision)}finally{writer.close()}
     return reflection(request)})
@@ -109,7 +109,7 @@ test('a concurrent project update makes reflection stale and never applies its s
 test('closing and reopening an in-flight reflection retains unknown and never replays its model request',async()=>{
   let mainCalls=0,auxCalls=0,started!:()=>void,resolveAux!:(response:LlmChatResponse)=>void,oldRequest!:LlmChatRequest
   const actual=new Promise<void>(resolve=>{started=resolve})
-  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages[0]!.content.includes('"status":"unknown"'));return control(request,'finish')},request=>{auxCalls++;oldRequest=request;started();return new Promise(resolve=>{resolveAux=resolve})})
+  const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect');assert.ok(request.messages.map(message => message.content).join('\n').includes('"status":"unknown"'));return control(request,'finish')},request=>{auxCalls++;oldRequest=request;started();return new Promise(resolve=>{resolveAux=resolve})})
   try{f.start();await Promise.race([actual,delay(10000,undefined,{ref:false}).then(()=>{throw new Error('reflection did not invoke its actual provider')})]);const before=f.reopen();const done=f.until('completed');f.send('run.resume',{});await done
     assert.equal(auxCalls,1);assert.equal(mainCalls,3);assert.equal(f.loop.exportState().snapshot.run.runId,before.snapshot.run.runId)
     resolveAux(reflection(oldRequest));await delay(30)
@@ -128,7 +128,7 @@ for(const invented of [true,false])test(`reflection ${invented?'rejects invented
   let mainCalls=0
   const f=fixture(request=>{if(++mainCalls===1)return failedRead();if(mainCalls===2)return control(request,'reflect')
     if(invented)assert.ok(reflectionView(request).error.includes('REFLECTION_EVIDENCE_UNKNOWN'));else assert.equal(reflectionView(request).output.candidateDiffs.length,1);return control(request,'finish')},request=>{
-    const lines=request.messages[0]!.content.split('\n')
+    const lines=request.messages.map(message => message.content).join('\n').split('\n')
     const {publications}=JSON.parse(lines.find(line=>line.startsWith('{"publications":'))!)
     const {evidenceIndex}=JSON.parse(lines.find(line=>line.startsWith('{"runtimeState":'))!)
     const publication=publications.find((item:{scope:string})=>item.scope==='session')
@@ -151,7 +151,7 @@ test('a live auxiliary owner is not stolen and its pending call blocks parent co
       pending.catch(()=>{})
       return control(request,'reflect')
     }
-    assert.ok(request.messages[0]!.content.includes('REFLECTION_REQUEST_STILL_RUNNING'));return control(request,'finish')
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('REFLECTION_REQUEST_STILL_RUNNING'));return control(request,'finish')
   },async()=>{throw new Error('must not create another auxiliary owner')})
   try{const failed=f.until('failed');f.start();await failed;assert.equal(mainCalls,3);assert.match(f.loop.exportState().snapshot.run.failure!.message,/pending_auxiliary/)
     const db=f.db();try{const record=JSON.parse((db.prepare('SELECT state_json FROM runtime_auxiliary_calls').get() as {state_json:string}).state_json);assert.equal(record.status,'running');assert.equal(record.consumption,undefined)}finally{db.close()}
@@ -163,8 +163,8 @@ test('a later reflection exposes its current result while the earlier reservatio
   const f=fixture(request=>{
     if(++mainCalls===1)return failedRead()
     if(mainCalls===2)return control(request,'reflect')
-    if(mainCalls===3){assert.ok(request.messages[0]!.content.includes('RETRYABLE_REFLECTION_RESERVATION'));db.exec('DROP TRIGGER retryable_reflection');return control(request,'reflect')}
-    assert.ok(request.messages[0]!.content.includes('读取未找到真实原件'));assert.ok(!request.messages[0]!.content.includes('RETRYABLE_REFLECTION_RESERVATION'));return control(request,'finish')
+    if(mainCalls===3){assert.ok(request.messages.map(message => message.content).join('\n').includes('RETRYABLE_REFLECTION_RESERVATION'));db.exec('DROP TRIGGER retryable_reflection');return control(request,'reflect')}
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('读取未找到真实原件'));assert.ok(!request.messages.map(message => message.content).join('\n').includes('RETRYABLE_REFLECTION_RESERVATION'));return control(request,'finish')
   },request=>{auxCalls++;return reflection(request)})
   const store=new RuntimeAuxiliaryStore(f.root);store.close();db=f.db()
   try{

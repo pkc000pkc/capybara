@@ -3856,9 +3856,10 @@ test('model-loaded skill references and scripts reach subsequent model requests'
     })
     await client.waitFor('chat.assistant.completed')
     assert.equal(requests.length, 4)
-    assert.doesNotMatch(requests[0]?.messages[0]?.content ?? '', /# Project Files/)
-    assert.match(requests[1]?.messages[0]?.content ?? '', /# Project Files/)
-    assert.match(requests[2]?.messages[0]?.content ?? '', /skill reference: references\/safety\.md/)
+    const requestText = (request: LlmChatRequest | undefined) => request?.messages.map(message => message.content).join('\n') ?? ''
+    assert.doesNotMatch(requestText(requests[0]), /# Project Files/)
+    assert.match(requestText(requests[1]), /# Project Files/)
+    assert.match(requestText(requests[2]), /skill reference: references\/safety\.md/)
     const scriptResult = requests[3]?.messages.find(
       (message) => message.role === 'tool' && message.name === 'run_skill_script',
     )
@@ -3866,7 +3867,7 @@ test('model-loaded skill references and scripts reach subsequent model requests'
     const projectedReference = JSON.parse(requests[3]!.messages.find(message => message.role === 'tool' && message.name === 'read_skill_resource')!.content)
     assert.equal(projectedReference.result.content, undefined)
     assert.equal(projectedReference.result.contentRef, 'active_skill_context')
-    assert.match(requests[3]!.messages[0]!.content, /# File Safety/)
+    assert.match(requestText(requests[3]), /# File Safety/)
     const snapshotIndex = client.events.length
     client.send('runtime.snapshot.get', {})
     const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)

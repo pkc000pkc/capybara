@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   appendDoesNotRewriteVariable,
   compressContextCacheVariable,
+  contextCachePrefixUpdate,
   emptyContextCacheVariable,
   materializeContextCacheVariable,
   replaceContextCacheVariableSection,
@@ -18,6 +19,7 @@ import {
 test('new content stays off the frozen variable until compression rewrites the whole variable', () => {
   const assembled = 'stable prefix\n\n# Project Context\nold project\n\n# Session Context\nold session'
   const materialized = materializeContextCacheVariable(emptyContextCacheVariable(), assembled, 0)
+  assert.equal(materialized.prefix, 'stable prefix')
   assert.equal(materialized.content, '# Project Context\nold project\n\n# Session Context\nold session')
 
   const afterAppend = { ...materialized }
@@ -31,12 +33,23 @@ test('new content stays off the frozen variable until compression rewrites the w
   )
   assert.equal(compressed.compressionCount, 1)
   assert.equal(compressed.coveredThrough, 4)
+  assert.equal(compressed.prefix, 'stable prefix')
   assert.equal(compressed.content, '# Project Context\ncompressed project\n\n# Session Context\ncompressed session')
   assert.notEqual(compressed.content, materialized.content)
   assert.equal(
     replaceContextCacheVariableSection(assembled, compressed.content),
     'stable prefix\n\n# Project Context\ncompressed project\n\n# Session Context\ncompressed session',
   )
+})
+
+test('a later prefix change appends only the updated project prompt tail', () => {
+  const frozen = 'stable protocol\n\n## Project System Prompt (lower priority)\nUser: first'
+  const live = 'stable protocol\n\n## Project System Prompt (lower priority)\nUser: second\nLoaded project tools:\n- read_file'
+  assert.equal(
+    contextCachePrefixUpdate(frozen, live),
+    '## Project System Prompt (lower priority)\nUser: second\nLoaded project tools:\n- read_file',
+  )
+  assert.equal(contextCachePrefixUpdate(frozen, frozen), '')
 })
 
 test('task total sums recorded parsed usage and derives ratios only from those fields', () => {

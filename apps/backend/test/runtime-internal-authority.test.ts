@@ -10,7 +10,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding, ServerEve
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function ask(request: LlmChatRequest): LlmChatResponse {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
   const binding: RuntimeRequestBinding = JSON.parse(match[0])
   const envelope: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'ask_user', userMessage: '请提供下一步输入。',

@@ -86,6 +86,26 @@ export function recordedRatiosFromSums(sums: Record<string, number>): Record<str
   return ratios
 }
 
+export const CACHE_MEASUREMENT_RELATIVE_PATH = '.capybara/cache-measurement.json'
+
+export interface CacheMeasurementExport {
+  updatedAt: string
+  details: CacheRequestDetail[]
+  totals: CacheHitTaskTotal[]
+}
+
+export function cacheMeasurementExport(input: {
+  updatedAt: string
+  details: readonly CacheRequestDetail[]
+  totals: readonly CacheHitTaskTotal[]
+}): CacheMeasurementExport {
+  return {
+    updatedAt: input.updatedAt,
+    details: input.details.map((detail) => ({ ...detail })),
+    totals: input.totals.map((total) => ({ ...total, details: total.details.map((detail) => ({ ...detail })) })),
+  }
+}
+
 export function totalCacheHitAfterTask(input: {
   runId: string
   taskId: string | null

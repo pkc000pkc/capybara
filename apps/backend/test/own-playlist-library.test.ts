@@ -36,7 +36,7 @@ const childData = {
 }
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
   return JSON.parse(match[0])
 }
@@ -65,7 +65,7 @@ function firstPrompt(options: Partial<RuntimeLoopOptions> = {}): Promise<string>
   const llm: RuntimeLlm = {
     getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'playlist-hint-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
     chat: async request => {
-      prompt = request.messages[0]?.content ?? ''
+      prompt = request.messages.map(message => message.content).join('\n') ?? ''
       settle()
       return reply(request)
     },

@@ -243,8 +243,8 @@ test('the actual outbound model request is journaled with complete run/request i
   let f: ReturnType<typeof fixture>, calls = 0
   const actor: RuntimeLlm = { ...llm, chat: async request => {
     calls++
-    const system = request.messages.find(message => message.role === 'system')!.content
-    const match = system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+    const system = request.messages.map(message => message.content).join('\n')
+    const match = [...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
     assert.ok(match)
     const binding = JSON.parse(match[0]), publicationId = JSON.stringify([binding.runId, binding.requestId])
     const publications = f.store.readPublications('journal-session').filter(p => p.channel === 'model' && p.publicationId === publicationId)

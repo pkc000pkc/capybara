@@ -10,8 +10,8 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimePlanTask, RuntimeRequestB
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
-  const match = system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const system = request.messages.map(message => message.content).join('\n')
+  const match = [...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match, 'actual model request must include its full runtime binding')
   return JSON.parse(match[0]) as RuntimeRequestBinding
 }
@@ -96,10 +96,10 @@ test('a planned document node offers a control carrier alongside its observation
       const names = request.tools?.map(tool => tool.name)
       assert.ok(names?.includes('search_resources'))
       assert.ok(names?.includes('submit_capybara_control'))
-      const system = request.messages[0]!.content
+      const system = request.messages.map(message => message.content).join('\n')
       const notice = calls === 2 ? /managed documents/ : /Batch rejected.*No call ran/
       assert.ok(request.messages.some(message => notice.test(message.content)))
-      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? system
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update' && message.content.includes('# Project Context'))?.content ?? system
       const session = contextView.split('# Session Context')[1]!
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
       const candidate = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
@@ -115,7 +115,7 @@ test('a planned document node offers a control carrier alongside its observation
     }
     if (calls === 4) {
       assert.deepEqual(request.tools?.map(tool => tool.name), ['submit_capybara_control'])
-      const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       committedRef = state.recentContextEdits[0].completionActionRef
       assert.match(committedRef, /^context:receipt-/)
       return carrier(response(request, { decision: 'complete_plan_nodes', planProgress: {
@@ -153,7 +153,7 @@ for (const sufficient of [true, false]) test(`the tool round limit keeps a contr
     assert.equal(calls, 2)
     assert.deepEqual(request.tools, [])
     assert.equal(request.responseFormat, 'json')
-    const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     assert.equal(state.budget.usedToolRounds, 1)
     assert.equal(state.budget.toolRoundsExhausted, true)
     assert.ok(request.messages.some(message => message.toolCallId === 'last-allowed'))
@@ -193,7 +193,7 @@ test('one rejection identifies all of a previous node’s tool receipts and the 
       return complete(1, 'index', ['call:index-receipt'])
     }
     if (callCount === 4) {
-      assert.ok(request.messages[0]!.content.includes('"not":{"enum":['))
+      assert.ok(request.messages.map(message => message.content).join('\n').includes('"not":{"enum":['))
       return complete(2, 'confirm', [firstStepRef, 'call:index-receipt'])
     }
     if (callCount === 5) {
@@ -392,7 +392,7 @@ test('a stale request in continue is repaired with the exact current binding', a
   await withLoop(request => {
     calls += 1
     const current = binding(request)
-    const schema = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"type":"object"'))!)
+    const schema = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"type":"object"')).at(-1)!)
     assert.deepEqual(schema.properties.binding.const, current)
     if (calls === 1) {
       priorRequestId = current.requestId
@@ -519,7 +519,7 @@ for (const kind of ['action', 'evidence'] as const) test(`an invalid finish ${ki
   let calls = 0
   await withLoop(request => {
     calls++
-    assert.match(request.messages[0]!.content, /"completionActionRefs":\[\]/)
+    assert.match(request.messages.map(message => message.content).join('\n'), /"completionActionRefs":\[\]/)
     if (calls === 2) assert.ok(request.messages.some(message => message.content.includes(
       kind === 'action' ? 'outside the current completed action ledger' : 'evidence IDs absent from the current documents')))
     return response(request, { decision: 'finish', userMessage: '已根据历史资料答复。',
@@ -605,10 +605,10 @@ for (const variant of ['exact', 'bounded', 'different-file', 'outside-range', 'c
       if (calls === 6) {
         assert.deepEqual(request.tools, [])
         assert.match(request.messages.at(-1)?.content ?? '', /RUNTIME_CONTEXT_PLAN_NODE_REQUIRED.*No diff was committed/)
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         assert.equal(state.recentContextEdits, undefined)
       }
-      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update')?.content ?? request.messages[0]!.content
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update' && message.content.includes('# Project Context'))?.content ?? request.messages.map(message => message.content).join('\n')
       const session = contextView.split('# Session Context')[1]!
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
       const candidate = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
@@ -620,7 +620,7 @@ for (const variant of ['exact', 'bounded', 'different-file', 'outside-range', 'c
         payload: { body: '两项记录待核对。', evidenceRefs: candidate.evidence.map((item: { id: string }) => item.id) }, idempotencyKey: 'settled-record' }] })
     }
     if (edited && calls === 7) {
-      const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       editRef = state.recentContextEdits.find((edit: { planTaskId: string }) => edit.planTaskId === execution.id).completionActionRef
       assert.match(editRef, /^context:receipt-/)
       return native('outdated-file', 'read_file', { include_line_numbers: true, file_name: 'record.txt', start_line: 1, end_line: 32 })
@@ -864,7 +864,7 @@ test('pending plan revisions admit only verifiable new references and repair wit
       return plan(1, { ...task, evidenceRefs: ['invented-evidence'] })
     }
     if (calls === 5) {
-      const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       assert.equal(state.planRevision, 1)
       assert.deepEqual(state.requiredActions, task.requiredActions)
       assert.deepEqual(state.requiredEvidenceRefs, [])

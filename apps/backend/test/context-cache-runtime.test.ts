@@ -12,8 +12,8 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding } from '#p
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
-  const match = system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const system = request.messages.map(message => message.content).join('\n')
+  const match = [...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match, 'actual model request must include its full runtime binding')
   return JSON.parse(match[0]) as RuntimeRequestBinding
 }
@@ -85,6 +85,10 @@ test('runtime appends new content as messages and leaves the earlier context var
     const secondVariable = contextCacheVariableSection(requests[1]!.messages[0]!.content)
     assert.ok(firstVariable.startsWith('# Project Context'))
     assert.equal(secondVariable, firstVariable)
+    assert.equal(requests[1]!.messages[0]!.content, requests[0]!.messages[0]!.content)
+    assert.equal(contextCacheVariableSection(requests[0]!.messages[0]!.content).length > 0, true)
+    assert.ok(!requests[0]!.messages[0]!.content.includes('"sessionId"'))
+    assert.ok(requests[1]!.messages.some((message) => message.name === 'runtime_state' && message.content.includes(binding(requests[1]!).requestId)))
     assert.ok(requests[1]!.messages.length > requests[0]!.messages.length)
     const appended = requests[1]!.messages.find((message) => message.name === 'context_cache_update')
     assert.ok(appended, 'new context must stay on the message list')
@@ -102,6 +106,15 @@ test('runtime appends new content as messages and leaves the earlier context var
     assert.equal(measurement.totals[0]?.summedParsedFields.cacheReadTokens, 100)
     assert.equal(measurement.totals[0]?.summedParsedFields.inputTokens, 160)
     assert.equal(measurement.totals[0]?.recordedRatios['cacheReadTokens/inputTokens'], 100 / 160)
+    const exported = JSON.parse(fs.readFileSync(path.join(projectDir, '.capybara/cache-measurement.json'), 'utf8')) as {
+      details: Array<{ parsedUsage?: { prompt_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } }>
+      totals: Array<{ runStatus: string; requestCount: number; details: unknown[] }>
+    }
+    assert.equal(exported.details.length, 2)
+    assert.equal(exported.details[0]?.parsedUsage?.prompt_tokens, 80)
+    assert.equal(exported.details[0]?.parsedUsage?.prompt_tokens_details?.cached_tokens, 50)
+    assert.equal(exported.totals[0]?.runStatus, 'completed')
+    assert.equal(exported.totals[0]?.requestCount, 2)
   } finally {
     loop.close()
     fs.rmSync(projectDir, { recursive: true, force: true })
@@ -111,7 +124,7 @@ test('runtime appends new content as messages and leaves the earlier context var
 test('compression rewrites the whole earlier context variable and then later appends stay on the message list', async () => {
   const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-cache-compress-'))
   initializeProjectDirectory(projectDir)
-  new ProjectResources(projectDir).saveSettings({ context: { max_input_tokens: 12_400, context_window_tokens: 16_000 } })
+  new ProjectResources(projectDir).saveSettings({ context: { max_input_tokens: 11_800, context_window_tokens: 16_000 } })
   const requests: LlmChatRequest[] = []
   const llm: RuntimeLlm = {
     getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'cache-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
@@ -150,6 +163,59 @@ test('compression rewrites the whole earlier context variable and then later app
     )
     assert.ok(measurement.totals[0])
     assert.equal(measurement.totals[0]?.requestCount, measurement.details.length)
+  } finally {
+    loop.close()
+    fs.rmSync(projectDir, { recursive: true, force: true })
+  }
+})
+
+test('a cancelled task still exports per-request usage and a task-end total', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-cache-cancel-'))
+  initializeProjectDirectory(projectDir)
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => { release = resolve })
+  let calls = 0
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'cache-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      calls += 1
+      if (calls === 1) {
+        return { ...envelope(request, {}), text: '', toolCalls: [{ id: 'search-files', name: 'search_resources', arguments: { query: 'files', kinds: ['tool'], limit: 1 } }] }
+      }
+      await blocked
+      return envelope(request, {
+        decision: 'finish',
+        userMessage: '不应完成。',
+        completionCheck: { taskId: binding(request).taskId, requiredActions: ['call:search-files'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '取消' },
+      })
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir, sessionId: 'cache-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    contextOrganization: { enabled: true, minGroups: 1000 },
+  })
+  try {
+    const cancelled = waitFor(loop, 'cancelled')
+    const send = command('cache-cancel', '查找文件工具')
+    loop.validate(send)
+    loop.execute(send, 1)
+    const started = Date.now()
+    while (calls < 2 && Date.now() - started < 2000) await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(calls, 2)
+    const cancel = {
+      version: 1, kind: 'command', id: 'command-cache-cancel-run', type: 'run.cancel',
+      sessionId: 'cache-session', timestamp: new Date().toISOString(), payload: {},
+    } as ClientCommand
+    loop.validate(cancel)
+    loop.execute(cancel, 2)
+    release()
+    await cancelled
+    const exported = JSON.parse(fs.readFileSync(path.join(projectDir, '.capybara/cache-measurement.json'), 'utf8')) as {
+      details: unknown[]
+      totals: Array<{ runStatus: string; requestCount: number }>
+    }
+    assert.ok(exported.details.length >= 1)
+    assert.equal(exported.totals[0]?.runStatus, 'cancelled')
   } finally {
     loop.close()
     fs.rmSync(projectDir, { recursive: true, force: true })

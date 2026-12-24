@@ -17,7 +17,7 @@ function command<TType extends ClientCommand['type']>(type: TType, payload: Extr
 }
 
 function requestBinding(system: string): RuntimeRequestBinding {
-  const line = system.split('\n').find(value => value.startsWith('{"sessionId":'))
+  const line = system.split('\n').filter(value => value.startsWith('{"sessionId":')).at(-1)
   assert.ok(line, 'missing structured request binding')
   return JSON.parse(line) as RuntimeRequestBinding
 }
@@ -117,7 +117,7 @@ test('RuntimeLoop dispatches a structured envelope tool action through the norma
   const envelopeLlm: RuntimeLlm = {
     chat: async (request) => {
       modelCalls += 1
-      const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
+      const system = request.messages.map(message => message.content).join('\n')
       const { requestId, sessionId, runId } = requestBinding(system)
       assert.ok(requestId)
       assert.ok(sessionId)
@@ -235,7 +235,7 @@ test('RuntimeLoop finish gate rejects uncompleted required actions', async () =>
   initializeProjectDirectory(projectDir)
   const gateLlm: RuntimeLlm = {
     chat: async (request) => {
-      const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
+      const system = request.messages.map(message => message.content).join('\n')
       const { requestId, sessionId, runId } = requestBinding(system)
       return {
         provider: 'custom', model: 'test', finishReason: 'stop', raw: {},

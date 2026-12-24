@@ -223,7 +223,7 @@ test('a configured classifier preserves a long read and avoids reclassifying ver
         assert.match(request.messages.at(-1)!.content, /File evidence checkpoint.*visible|File evidence checkpoint.*source lines/)
         assert.match(request.messages.at(-1)!.content, /does not establish whether a condition was met, report that as unknown/)
         assert.equal(request.messages.filter(message => message.name === 'read_file').length, 3)
-        const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
         assert.ok(match)
         const envelope: ControlEnvelopeV2 = { envelopeVersion: 2, binding: JSON.parse(match[0]), decision: 'continue',
           reasoningNextStep: '需要核查用户所需的原件逐字行，补读归档原文件。', userMessage: '', actions: [], planProposal: null,
@@ -232,12 +232,12 @@ test('a configured classifier preserves a long read and avoids reclassifying ver
       }
       if (requests.length >= 6 && requests.length <= 8) {
         assert.deepEqual(request.tools, [])
-        const conversational = request.messages.filter((message) => message.name !== 'context_cache_update')
+        const conversational = request.messages.filter((message) => message.name !== 'context_cache_update' && message.name !== 'runtime_state')
         assert.match(conversational.at(-1)!.content, requests.length === 7 ? /finish referenced evidence IDs absent/ : /File evidence checkpoint/)
         if (requests.length === 7) assert.equal(conversational.at(-2)!.content, `${a}\n${b}`)
-        const system = request.messages[0]!.content
+        const system = request.messages.map(message => message.content).join('\n')
         assert.ok(system.includes(a) && system.includes(b))
-        const binding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
+        const binding = JSON.parse(system.split('\n').filter(line => line.startsWith('{"sessionId":')).at(-1)!)
         const envelope: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'finish',
           userMessage: `${a}\n${b}`, actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null,
           completionCheck: { taskId: binding.taskId, requiredActions: [], requiredEvidenceRefs: requests.length === 6 ? ['unregistered-file-evidence'] : [],
@@ -693,7 +693,7 @@ test('a large original-only file batch gets one review and can still authorize a
         assert.deepEqual(request.tools, [])
         assert.match(request.messages.at(-1)!.content, /File evidence checkpoint/)
         assert.equal(request.messages.filter(message => message.name === 'read_file').length, 2)
-        const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
         assert.ok(match)
         return { provider: 'custom', model: 'test', raw: {}, text: JSON.stringify({ envelopeVersion: 2, binding: JSON.parse(match[0]),
           decision: 'continue', userMessage: '', actions: [], candidateDiffs: [], evidenceRequests: [], uncertainties: [],
@@ -706,7 +706,7 @@ test('a large original-only file batch gets one review and can still authorize a
         assert.deepEqual(request.tools, [])
         assert.match(request.messages.at(-1)!.content, /File evidence checkpoint/)
         assert.equal(request.messages.filter(message => message.name === 'read_file').length, 3)
-        const binding = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"sessionId":'))!)
+        const binding = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"sessionId":')).at(-1)!)
         return { provider: 'custom', model: 'test', raw: {}, text: JSON.stringify({ envelopeVersion: 2, binding, decision: 'finish',
           userMessage: '来源 A：仅在验证完成后放行。\n来源 B：尚未确认交接。', actions: [], candidateDiffs: [], evidenceRequests: [], uncertainties: [],
           planProposal: null, waitSpec: null, completionCheck: { taskId: binding.taskId, requiredActions: [], requiredEvidenceRefs: [],
@@ -805,7 +805,7 @@ for (const failure of [undefined, 'source', 'commit', 'project', 'training', 'le
         arguments: requests.length === 1 ? { ids: ['project-files:read_file'] } : { file_name: 'refund.txt', start_line: 1, end_line: 10 },
       }] }
       assert.equal(requests.length, 3)
-      const system = request.messages[0]!.content
+      const system = request.messages.map(message => message.content).join('\n')
       if (successfulCommit) {
         assert.match(system, /来源 A 记录 125 美元/)
         assert.match(system, /来源 B 记录 120 美元/)
@@ -821,7 +821,7 @@ for (const failure of [undefined, 'source', 'commit', 'project', 'training', 'le
       assert.equal(input.bindings, undefined)
       assert.equal(input.snapshotId, undefined)
       assert.ok(input.sources.every((source: any) => Number.isInteger(source.ref) && !source.id && !source.sourceHash))
-      assert.doesNotMatch(request.messages[0]!.content, /capybara:candidate-meta/)
+      assert.doesNotMatch(request.messages.map(message => message.content).join('\n'), /capybara:candidate-meta/)
       const found = input.sources.find((source: any) => source.origin === 'tool' && source.text.includes('125') && source.text.includes('120'))
       const observations = failure === 'reference-source' ? [{ sources: [10000], text: '未知编号' }]
         : found ? [{ sources: [found.ref], text: '来源 A 记录 125 美元，来源 B 记录 120 美元。' }] : []
@@ -1064,7 +1064,7 @@ test('a follow-up without new tool evidence reuses organized context below budge
       id: `file-${rounds}`, name: rounds === 1 ? 'load_resources' : 'read_file',
       arguments: rounds === 1 ? { ids: ['project-files:read_file'] } : { file_name: 'refund.txt' },
     }] }
-    assert.match(request.messages[0]!.content, /来源 A 记录 125 美元/)
+    assert.match(request.messages.map(message => message.content).join('\n'), /来源 A 记录 125 美元/)
     assert.ok(!request.messages.some(message => message.name === 'read_file'))
     return { provider: 'custom', model: 'test', raw: {}, text: '{"status":"completed","content":"两方资料保留。"}' }
   } }

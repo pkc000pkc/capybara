@@ -366,7 +366,7 @@ test('legacy compatibility: the model projection includes persisted project cont
   const llm: RuntimeLlm = {
     chat: async (request) => {
       requests.push(request)
-      const system = request.messages.find((message) => message.role === 'system')?.content ?? ''
+      const system = request.messages.map(message => message.content).join('\n')
       if (system.includes('system context organization stage')) {
         const user = request.messages.find((message) => message.role === 'user')?.content ?? '{}'
         const input = JSON.parse(user) as { project?: { documentId: string; revision: number; projectionId: string; projectionHash: string; markdown: string } }

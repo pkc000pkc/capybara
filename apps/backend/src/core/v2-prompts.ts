@@ -155,39 +155,135 @@ export interface RuntimePromptState {
   planProgressBinding?: PlanProgressBinding
 }
 
-export function buildV2RuntimePrompt(state: RuntimePromptState): string {
-  if (!state.binding) return '当前尚无模型请求绑定；此处为只读上下文预览。'
+export interface V2RuntimeVolatileState {
+  request_binding: unknown
+  output_schema: unknown
+  action_transport: unknown
+  runtime_state: unknown
+  capability_catalog: unknown
+  workflow_guidance: unknown
+  delegation_guidance: unknown
+  active_runtime_prompt?: string
+}
+
+function runtimePromptFlags(state: RuntimePromptState) {
   const showFileQuotes = (state.showContextReferences === true || state.showNativeFileQuotes === true)
     && (state.allowedDecisions?.includes('finish') ?? true)
   const tasks = state.taskControl?.tasks ?? []
-  const delegationGuidance = state.delegationGuidance as { available?: boolean; candidateTaskIds?: unknown[]; independentReadyTaskIds?: unknown[] } | undefined
-  const renderedDelegationGuidance = state.showDelegation && Boolean(delegationGuidance?.available || delegationGuidance?.candidateTaskIds?.length || delegationGuidance?.independentReadyTaskIds?.length)
-    ? state.delegationGuidance
-    : { available: false }
-  const runtime = renderV2Prompt('runtime', {
-    request_binding: state.binding,
-    output_schema: nativeControlEnvelopeSchema(state.allowedDecisions, state.hasCompletedActions, showFileQuotes, state.showPlannedDiffs,
-      state.askUserTaskIds, state.planProgressBinding, tasks.length ? state.binding.taskId : undefined, state.binding),
-    action_transport: 'provider-native',
-    runtime_state: state.runtimeState ?? state.taskControl,
-    capability_catalog: state.capabilityCatalog ?? [],
-    workflow_guidance: state.workflowGuidance ?? { available: false },
-    delegation_guidance: state.showDelegation ? renderedDelegationGuidance : '',
-    project_context_projection: '本请求的 project_context 数据区，包含投影绑定。',
-    session_context_projection: '本请求的 session_context 数据区，包含投影绑定。',
-    recent_messages_and_observations: '本请求独立消息通道中的近期消息与真实工具结果。',
-  }, {
+  return {
+    showFileQuotes,
+    tasks,
     showMcpForm: state.showMcpForm, showFileReferences: state.showFileReferences,
     showMcpRecovery: state.showMcpRecovery, showWorkflowRecovery: state.showWorkflowRecovery,
     showDelegation: state.showDelegation, showChildReview: state.showChildReview,
     showUnresolvedFileLines: state.showUnresolvedFileLines, showContextReferences: state.showContextReferences,
-    showFileQuotes, showContextEditReceipts: state.showContextEditReceipts, showPlannedDiffs: state.showPlannedDiffs,
+    showContextEditReceipts: state.showContextEditReceipts, showPlannedDiffs: state.showPlannedDiffs,
     showHumanInput: state.humanInTheLoop !== false,
     showOwnPlaylistLibrary: state.ownPlaylistLibrary === true,
     showPlanExecution: Boolean(state.taskControl?.planning?.required || tasks.length),
     showPlanAmendment: tasks.length > 0 && (state.allowedDecisions?.includes('propose_plan') ?? true),
     showSettledPlan: state.allowedDecisions?.includes('finish') === true && tasks.length > 0
       && tasks.every(task => task.status === 'completed'),
+  }
+}
+
+function runtimeVolatileFields(state: RuntimePromptState): Omit<V2RuntimeVolatileState, 'active_runtime_prompt'> {
+  const flags = runtimePromptFlags(state)
+  const delegationGuidance = state.delegationGuidance as { available?: boolean; candidateTaskIds?: unknown[]; independentReadyTaskIds?: unknown[] } | undefined
+  const renderedDelegationGuidance = state.showDelegation && Boolean(delegationGuidance?.available || delegationGuidance?.candidateTaskIds?.length || delegationGuidance?.independentReadyTaskIds?.length)
+    ? state.delegationGuidance
+    : { available: false }
+  return {
+    request_binding: state.binding,
+    output_schema: nativeControlEnvelopeSchema(state.allowedDecisions, state.hasCompletedActions, flags.showFileQuotes, state.showPlannedDiffs,
+      state.askUserTaskIds, state.planProgressBinding, flags.tasks.length ? state.binding!.taskId : undefined, state.binding),
+    action_transport: 'provider-native',
+    runtime_state: state.runtimeState ?? state.taskControl,
+    capability_catalog: state.capabilityCatalog ?? [],
+    workflow_guidance: state.workflowGuidance ?? { available: false },
+    delegation_guidance: state.showDelegation ? renderedDelegationGuidance : '',
+  }
+}
+
+function runtimeTemplateBlock(name: string): string {
+  const match = promptAssets.runtime.content.match(new RegExp(`<!-- capybara:${name} -->\\r?\\n([\\s\\S]*?)<!-- \\/capybara:${name} -->`))
+  return match?.[1]?.trim() ?? ''
+}
+
+function filterHumanInputBlocks(text: string, showHumanInput: boolean): string {
+  return text.replace(
+    /<!-- capybara:human-input -->\r?\n([\s\S]*?)<!-- \/capybara:human-input -->\r?\n?/g,
+    (_match, body: string) => showHumanInput ? `${body}\n` : '',
+  ).replace(
+    /<!-- capybara:autonomous -->\r?\n([\s\S]*?)<!-- \/capybara:autonomous -->\r?\n?/g,
+    (_match, body: string) => showHumanInput ? '' : `${body}\n`,
+  )
+}
+
+function activeRuntimeGuidance(state: RuntimePromptState): string {
+  const flags = runtimePromptFlags(state)
+  const blocks = [
+    flags.showPlanExecution ? filterHumanInputBlocks(runtimeTemplateBlock('plan-execution'), flags.showHumanInput) : '',
+    flags.showPlanAmendment ? runtimeTemplateBlock('plan-amendment') : '',
+    flags.showWorkflowRecovery ? runtimeTemplateBlock('workflow-recovery') : '',
+    flags.showFileReferences ? runtimeTemplateBlock('file-reference') : '',
+    flags.showUnresolvedFileLines ? runtimeTemplateBlock('unresolved-file-lines') : '',
+    flags.showContextReferences ? runtimeTemplateBlock('context-references') : '',
+    flags.showFileQuotes ? runtimeTemplateBlock('file-quotes') : '',
+    flags.showContextEditReceipts ? runtimeTemplateBlock('context-edit-receipts') : '',
+    flags.showPlannedDiffs ? runtimeTemplateBlock('planned-diff') : '',
+    flags.showMcpForm ? runtimeTemplateBlock('mcp-form') : '',
+    flags.showMcpRecovery ? runtimeTemplateBlock('mcp-recovery') : '',
+    flags.showChildReview ? runtimeTemplateBlock('child-review') : '',
+    flags.showSettledPlan ? runtimeTemplateBlock('plan-settled') : '',
+  ].filter(Boolean)
+  return blocks.join('\n\n')
+}
+
+function renderRuntimePromptBody(state: RuntimePromptState, embedVolatile: boolean, stablePrefix: boolean): string {
+  const flags = runtimePromptFlags(state)
+  const volatile = runtimeVolatileFields(state)
+  const rendered = renderV2Prompt('runtime', {
+    request_binding: embedVolatile ? volatile.request_binding : '',
+    output_schema: embedVolatile ? volatile.output_schema : '',
+    action_transport: embedVolatile ? volatile.action_transport : '',
+    runtime_state: embedVolatile ? volatile.runtime_state : '',
+    capability_catalog: embedVolatile ? volatile.capability_catalog : '',
+    workflow_guidance: embedVolatile ? volatile.workflow_guidance : '',
+    delegation_guidance: embedVolatile ? volatile.delegation_guidance : '',
+    project_context_projection: '本请求的 project_context 数据区，包含投影绑定。',
+    session_context_projection: '本请求的 session_context 数据区，包含投影绑定。',
+    recent_messages_and_observations: '本请求独立消息通道中的近期消息与真实工具结果。',
+  }, stablePrefix ? {
+    showDelegation: flags.showDelegation,
+    showHumanInput: flags.showHumanInput,
+    showOwnPlaylistLibrary: flags.showOwnPlaylistLibrary,
+  } : {
+    showMcpForm: flags.showMcpForm, showFileReferences: flags.showFileReferences,
+    showMcpRecovery: flags.showMcpRecovery, showWorkflowRecovery: flags.showWorkflowRecovery,
+    showDelegation: flags.showDelegation, showChildReview: flags.showChildReview,
+    showUnresolvedFileLines: flags.showUnresolvedFileLines, showContextReferences: flags.showContextReferences,
+    showFileQuotes: flags.showFileQuotes, showContextEditReceipts: flags.showContextEditReceipts, showPlannedDiffs: flags.showPlannedDiffs,
+    showHumanInput: flags.showHumanInput,
+    showOwnPlaylistLibrary: flags.showOwnPlaylistLibrary,
+    showPlanExecution: flags.showPlanExecution,
+    showPlanAmendment: flags.showPlanAmendment,
+    showSettledPlan: flags.showSettledPlan,
   })
-  return runtime
+  if (!stablePrefix) return rendered
+  return rendered.replace(/\n## 宿主插入区[\s\S]*$/u, '\n## 宿主插入区\n\n当次绑定、运行状态和本轮启用的可选说明在 `runtime_state` 消息中。系统提示前缀保持稳定，新增内容追加到消息列表。\n')
+}
+
+export function buildV2RuntimeVolatileState(state: RuntimePromptState): V2RuntimeVolatileState | undefined {
+  if (!state.binding) return undefined
+  const activeGuidance = activeRuntimeGuidance(state)
+  return {
+    ...runtimeVolatileFields(state),
+    ...(activeGuidance ? { active_runtime_prompt: activeGuidance } : {}),
+  }
+}
+
+export function buildV2RuntimePrompt(state: RuntimePromptState, options: { embedVolatile?: boolean } = {}): string {
+  if (!state.binding) return '当前尚无模型请求绑定；此处为只读上下文预览。'
+  return renderRuntimePromptBody(state, options.embedVolatile !== false, options.embedVolatile === false)
 }
