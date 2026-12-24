@@ -280,6 +280,133 @@ test('a later agent turn remembers the agreement and the application page follow
   }
 })
 
+function researchBinding(request: LlmChatRequest): RuntimeRequestBinding {
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
+  assert.ok(match)
+  return JSON.parse(match[0]) as RuntimeRequestBinding
+}
+
+function organizeResearchHistory(request: LlmChatRequest): LlmChatResponse | undefined {
+  if (request.messages[0]?.content.includes('# Project Context')) return undefined
+  const input = JSON.parse(request.messages.at(-1)?.content ?? '{}') as {
+    snapshotId?: string
+    sources?: Array<{ id: string; origin?: string; text?: string }>
+    canProposeCoverage?: boolean
+  }
+  const observations: Array<{ id: string; sourceRefs: string[]; normalizedContent: string }> = []
+  const diffProposals: Array<Record<string, unknown>> = []
+  const archiveProposals: Array<Record<string, unknown>> = []
+  for (const [index, source] of (input.sources ?? []).entries()) {
+    if (source.origin === 'tool') {
+      observations.push({ id: `obs-${index}`, sourceRefs: [source.id], normalizedContent: String(source.text ?? '').slice(0, 1200) })
+      diffProposals.push({ scope: 'session', sourceObservationId: `obs-${index}`, operation: 'add_entry', headingPath: ['工作信息'], idempotencyKey: `${input.snapshotId}:diff:${index}` })
+    } else {
+      archiveProposals.push({ id: `${input.snapshotId}:archive:${index}`, sourceRefs: [source.id], reason: '原始执行轨迹保持可召回' })
+    }
+  }
+  return {
+    provider: 'custom', model: 'loop-test', finishReason: 'stop', raw: {},
+    text: JSON.stringify({
+      organizationVersion: 1, snapshotId: input.snapshotId, mode: 'organize', observations, diffProposals, archiveProposals,
+      recallProposals: [], uncertainties: [], coverageProposal: input.canProposeCoverage ? 'auto' : null,
+    }),
+  }
+}
+
+test('default budget research finishes after the page and agreement are written', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  let mainCount = 0
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(request)
+      const organized = organizeResearchHistory(request)
+      if (organized) return organized
+      mainCount += 1
+      if (mainCount === 1) {
+        return {
+          provider: 'custom', model: 'loop-test', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{
+            id: 'shape-research-app',
+            name: 'update_research_application',
+            arguments: {
+              goal: '研究 000682 近一个月量价',
+              agreements: ['下跌时在页面标注下跌'],
+              pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+            },
+          }],
+        }
+      }
+      if (mainCount <= 8 && request.tools?.some((tool) => tool.name === 'search_resources')) {
+        return {
+          provider: 'custom', model: 'loop-test', text: '', finishReason: 'tool_calls', raw: {},
+          toolCalls: [{ id: `search-${mainCount}`, name: 'search_resources', arguments: { query: `research-${mainCount}`, kinds: ['tool'], limit: 2 } }],
+        }
+      }
+      const current = researchBinding(request)
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /下跌时在页面标注下跌/)
+      return {
+        provider: 'custom', model: 'loop-test', finishReason: 'stop', raw: {},
+        text: JSON.stringify({
+          envelopeVersion: 2, binding: current, decision: 'finish', userMessage: '页面已更新。',
+          actions: [], candidateDiffs: [], evidenceRequests: [], uncertainties: [], planProposal: null, waitSpec: null,
+          completionCheck: { taskId: current.taskId, requiredActions: ['call:shape-research-app'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '完成' },
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project, sessionId: 'research-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const finished = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`research run did not finish: ${JSON.stringify(loop.exportState().snapshot.run)}`)), 25_000)
+      const unsubscribe = loop.onEvent((event) => {
+        if (event.type !== 'run.state.changed') return
+        if (event.payload.status === 'failed') {
+          clearTimeout(timer)
+          unsubscribe()
+          reject(new Error(event.payload.failure?.message ?? 'research run failed'))
+        } else if (event.payload.status === 'completed') {
+          clearTimeout(timer)
+          unsubscribe()
+          resolve()
+        }
+      })
+    })
+    const command = {
+      version: 1, kind: 'command', id: 'research-default-budget', type: 'chat.message.send',
+      sessionId: 'research-session', timestamp: '2026-12-08T00:00:00.000Z',
+      payload: { clientMessageId: 'research-default-budget-client', content: [{ type: 'text', text: '请按我的研究目标更新行情应用。' }], autoStart: true },
+    } as ClientCommand
+    loop.validate(command)
+    loop.execute(command, 1)
+    await finished
+    const page = fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+    assert.match(page, /量价异动/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '下跌时在页面标注下跌'), true)
+    const exported = JSON.parse(fs.readFileSync(path.join(project, '.capybara/cache-measurement.json'), 'utf8')) as {
+      details: unknown[]
+      totals: Array<{ runStatus: string; requestCount: number }>
+    }
+    assert.ok(exported.details.length >= 2)
+    assert.equal(exported.totals[0]?.runStatus, 'completed')
+    const prefixes = requests
+      .filter((request) => request.messages[0]?.content.includes('# Project Context'))
+      .map((request) => request.messages[0]!.content.slice(0, request.messages[0]!.content.indexOf('# Project Context')))
+    assert.ok(prefixes.length >= 2)
+    assert.ok(prefixes.every((prefix) => prefix === prefixes[0]))
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 function ask(request: LlmChatRequest): LlmChatResponse {
   const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)

@@ -1751,7 +1751,7 @@ export default defineHook({
       }
     }
     modelCalls += 1
-    const systemPrompt = request.messages[0]?.content ?? ''
+    const systemPrompt = request.messages.map((message) => message.content).join('\n')
     if (modelCalls === 1) {
       assert.match(systemPrompt, /Persistent declarative context/)
       assert.match(systemPrompt, /Recurring lifecycle behavior/)
@@ -2830,7 +2830,7 @@ test('attaching a tool automatically binds and renders its harness', async () =>
     }
     assert.ok(request.tools?.some((tool) => tool.name === 'read_file'))
     assert.equal(request.tools?.some((tool) => tool.name === 'delete_file'), false)
-    assert.match(request.messages[0]?.content ?? '', /Inspect files progressively/)
+    assert.match(request.messages.map((message) => message.content).join('\n'), /Inspect files progressively/)
     return {
       provider: 'custom',
       model: 'test-model',

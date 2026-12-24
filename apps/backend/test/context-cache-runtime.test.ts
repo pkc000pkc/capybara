@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { contextCacheVariableSection } from '#core/context-cache-assembly'
+import { contextCachePrefixSection, contextCacheVariableSection } from '#core/context-cache-assembly'
 import { initializeProjectDirectory } from '#core/project-initializer'
 import { ProjectResources } from '#core/project-resources'
 import { RuntimeLoop, type RuntimeLlm } from '#core/runtime-loop'
@@ -163,6 +163,54 @@ test('compression rewrites the whole earlier context variable and then later app
     )
     assert.ok(measurement.totals[0])
     assert.equal(measurement.totals[0]?.requestCount, measurement.details.length)
+  } finally {
+    loop.close()
+    fs.rmSync(projectDir, { recursive: true, force: true })
+  }
+})
+
+test('available skill list changes do not rewrite the cacheable system prefix', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capybara-cache-skills-'))
+  initializeProjectDirectory(projectDir)
+  const requests: LlmChatRequest[] = []
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'cache-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(structuredClone({ ...request, signal: undefined }))
+      const mainRequests = requests.filter((item) => item.messages[0]?.content.includes('# Project Context'))
+      if (mainRequests.length <= 8 && request.tools?.some((tool) => tool.name === 'search_resources')) {
+        return { ...envelope(request, {}), text: '', toolCalls: [{ id: `search-${mainRequests.length}`, name: 'search_resources', arguments: { query: `files-${mainRequests.length}`, kinds: ['tool'], limit: 1 } }] }
+      }
+      return envelope(request, {
+        decision: 'finish',
+        userMessage: '技能列表变化后仍保持前缀。',
+        completionCheck: { taskId: binding(request).taskId, requiredActions: ['call:search-1'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '完成' },
+      })
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir, sessionId: 'cache-session', llm, stepDelayMs: 0, streamDelayMs: 0,
+    contextOrganization: { enabled: true, minGroups: 1000 },
+  })
+  try {
+    const done = waitFor(loop, 'completed')
+    const send = command('cache-skills', '连续查找文件工具')
+    loop.validate(send)
+    loop.execute(send, 1)
+    await done
+    const mainRequests = requests.filter((item) => item.messages[0]?.content.includes('# Project Context'))
+    assert.ok(mainRequests.length >= 3)
+    const firstPrefix = contextCachePrefixSection(mainRequests[0]!.messages[0]!.content)
+    assert.match(firstPrefix, /Available skills:\n- project-files:/)
+    const laterWithoutTools = mainRequests.find((request) => (request.tools?.length ?? 0) === 0)
+    assert.ok(laterWithoutTools, 'later step must drop the available tool and skill list')
+    const measurement = loop.getCacheHitMeasurement()
+    for (const request of mainRequests) {
+      assert.equal(contextCachePrefixSection(request.messages[0]!.content), firstPrefix)
+    }
+    assert.equal(contextCachePrefixSection(laterWithoutTools.messages[0]!.content), firstPrefix)
+    assert.match(contextCachePrefixSection(laterWithoutTools.messages[0]!.content), /Available skills:\n- project-files:/)
+    assert.equal(measurement.totals[0]?.runStatus, 'completed')
   } finally {
     loop.close()
     fs.rmSync(projectDir, { recursive: true, force: true })

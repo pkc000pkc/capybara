@@ -50,6 +50,12 @@ test('a later prefix change appends only the updated project prompt tail', () =>
     '## Project System Prompt (lower priority)\nUser: second\nLoaded project tools:\n- read_file',
   )
   assert.equal(contextCachePrefixUpdate(frozen, frozen), '')
+  const frozenSkills = 'stable protocol\n\n## Project System Prompt (lower priority)\nAvailable skills:\n- project-files: inspect files'
+  const liveSkills = 'stable protocol\n\n## Project System Prompt (lower priority)\nAvailable skills: none'
+  assert.equal(
+    contextCachePrefixUpdate(frozenSkills, liveSkills),
+    '## Project System Prompt (lower priority)\nAvailable skills: none',
+  )
 })
 
 test('task total sums recorded parsed usage and derives ratios only from those fields', () => {

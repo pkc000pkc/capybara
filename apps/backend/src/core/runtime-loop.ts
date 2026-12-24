@@ -5809,8 +5809,9 @@ export class RuntimeLoop extends Loop {
       // Reserve full uncovered history, actual tool schemas and the selected
       // system prompt before allocating the two document views.
       const projectionBudgetTokens = Math.max(128, this.availableInputTokens() - skills.tokens - 512 - serializationReserve)
-      const projectBudgetTokens = hasProjectContext ? Math.max(64, Math.floor(projectionBudgetTokens * 0.25)) : 64
-      const sessionBudgetTokens = Math.max(currentUserCandidate ? 320 : 128, projectionBudgetTokens - projectBudgetTokens)
+      const projectShare = pinnedProject.length > 0 ? 0.25 : (hasProjectContext ? 0.15 : 0)
+      const projectBudgetTokens = hasProjectContext ? Math.max(64, Math.floor(projectionBudgetTokens * projectShare)) : 64
+      const sessionBudgetTokens = Math.max((currentUserCandidate || pinnedSession.length) ? 320 : 128, projectionBudgetTokens - projectBudgetTokens)
       const project = this.projectContextDocumentEngine.project({
         id: 'runtime-project-context',
         includeStructure: true,
@@ -5875,15 +5876,30 @@ export class RuntimeLoop extends Loop {
       let overrun = this.estimatedModelInputTokens(requestMessages(view.content, view.skills.messages), requestTools) - maxRequestInput
       // Markdown character limits do not account for string escapes in the
       // actual JSON request. Redistribute that documented excess once more.
+      // Do not shrink the projection so far that required entries drop out;
+      // leftover overrun is handled by rewriting the cache variable.
+      let keptRequired = view.missingRequired ? undefined : { view, overrun }
       for (let attempt = 0; attempt < 6 && overrun > 0 && !view.missingRequired; attempt++) {
         reserve += overrun + 64
-        view = assemble(items, includeCatalog, reserve)
-        overrun = this.estimatedModelInputTokens(requestMessages(view.content, view.skills.messages), requestTools) - maxRequestInput
+        const next = assemble(items, includeCatalog, reserve)
+        const nextOverrun = this.estimatedModelInputTokens(requestMessages(next.content, next.skills.messages), requestTools) - maxRequestInput
+        if (next.missingRequired && keptRequired) {
+          view = keptRequired.view
+          overrun = keptRequired.overrun
+          break
+        }
+        view = next
+        overrun = nextOverrun
+        if (!view.missingRequired) keptRequired = { view, overrun }
       }
       return { ...view, overrun }
     }
     const fit = () => {
       const assembled = fitDocuments(stageSkills, true)
+      // After the prefix is frozen, dropping the skill catalog only changes the
+      // live prefix. The request still sends the frozen prefix, so keep the
+      // catalog and let later skill-list changes append instead.
+      if (this.contextCacheVariable.materialized) return assembled
       return (assembled.skills.selected.length || assembled.skills.directoryCount) && (assembled.missingRequired || assembled.overrun > 0)
         ? fitDocuments([], false) : assembled
     }
@@ -6087,6 +6103,30 @@ export class RuntimeLoop extends Loop {
       const shortened = this.runtimeCacheStateMessage()
       const runtimeIndex = requestHistory.findIndex(message => message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME)
       if (shortened && runtimeIndex >= 0) requestHistory[runtimeIndex] = shortened
+    }
+    if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit
+      && this.contextCacheVariable.materialized) {
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
+      projectProjection = assembled.project
+      v2Projection = assembled.session
+      skillView = assembled.skills
+      requestHistory = skillView.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      ))
+      const compactedRuntime = this.runtimeCacheStateMessage()
+      if (compactedRuntime) appendCacheMessage(compactedRuntime)
     }
     const modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
     const request: LlmChatRequest = {
