@@ -20,7 +20,7 @@ import { initializeProjectDirectory } from '#core/project-initializer'
 import { RuntimeLoop, type RuntimeLlm } from '#core/runtime-loop'
 import { closeDefaultMarketResearchHosts, createDefaultMarketResearchService } from '#core/stock-market-research-factory'
 import type { ClientCommand, RuntimeRequestBinding } from '#protocol/runtime-protocol'
-import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
+import { createLlmService, LlmRequestError, type LlmChatRequest, type LlmChatResponse } from '#util/llm'
 
 const fallingBars: MarketDataProvider = {
   async fetchDailySeries(input) {
@@ -273,6 +273,269 @@ test('a later agent turn remembers the agreement and the application page follow
     assert.match(page, /量价异动/)
     assert.match(page, /下跌标注/)
     assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '下跌时在页面标注下跌'), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+function chatCommand(sessionId: string, text: string, id: string): ClientCommand {
+  return {
+    version: 1,
+    kind: 'command',
+    id,
+    type: 'chat.message.send',
+    sessionId,
+    timestamp: '2026-12-08T00:00:00.000Z',
+    payload: {
+      clientMessageId: `${id}-client`,
+      content: [{ type: 'text', text }],
+      autoStart: true,
+    },
+  } as ClientCommand
+}
+
+function waitForRun(loop: RuntimeLoop, timeoutMs: number, label: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}: ${JSON.stringify(loop.exportState().snapshot.run)}`)), timeoutMs)
+    const unsubscribe = loop.onEvent((event) => {
+      if (event.type !== 'run.state.changed') return
+      if (event.payload.status === 'failed') {
+        clearTimeout(timer)
+        unsubscribe()
+        reject(new Error(event.payload.failure?.message ?? `${label} failed`))
+      } else if (event.payload.status === 'paused' || event.payload.status === 'completed') {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve()
+      }
+    })
+  })
+}
+
+async function waitFor<T>(label: string, timeoutMs: number, read: () => T | undefined | Promise<T | undefined>): Promise<T> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    const value = await read()
+    if (value !== undefined) return value
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  throw new Error(label)
+}
+
+function researchPagePath(project: string): string {
+  return path.join(project, '.capybara', 'applications', 'market-research', 'pages', 'index.html')
+}
+
+function toolCall(name: string, args: Record<string, unknown>, id: string): LlmChatResponse {
+  return {
+    provider: 'custom',
+    model: 'loop-test',
+    text: '',
+    finishReason: 'tool_calls',
+    raw: {},
+    toolCalls: [{ id, name, arguments: args }],
+  }
+}
+
+test('an application callback writes the result back to the page and to context, and a later turn remembers it', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const laterSystems: string[] = []
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      if (last?.role === 'tool') return ask(request)
+      if (/应用回叫|回叫类型/.test(userText)) {
+        return toolCall('update_research_application', {
+          agreements: ['回调后在页面写明已处理'],
+          rules: ['回调后重新分析'],
+          pages: [{ page_id: 'home', title: '回调后的研究页', sections: ['goal', 'agreements', 'summary', 'data'] }],
+        }, 'callback-shape')
+      }
+      if (/还记得上次约定/.test(userText)) {
+        const rendered = request.messages.map((message) => message.content).join('\n')
+        laterSystems.push(rendered)
+        assert.match(rendered, /下跌时在页面标注下跌/)
+        assert.match(rendered, /回调后在页面写明已处理/)
+        return ask(request)
+      }
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-research-app')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'), 1)
+    await first
+    const pageUrl = await waitFor('application page was not served', 5_000, async () => {
+      const htmlPath = researchPagePath(project)
+      if (!fs.existsSync(htmlPath)) return undefined
+      const stateFile = path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json')
+      const latest = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { pageUrl?: string }
+      return latest.pageUrl
+    })
+    const before = fs.readFileSync(researchPagePath(project), 'utf8')
+    assert.match(before, /下跌时在页面标注下跌/)
+    assert.equal(before.includes('回调后在页面写明已处理'), false)
+    const callbackSettled = waitForRun(loop, 15_000, 'callback run did not settle')
+    const response = await fetch(`${pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    const payload = await response.json() as { started?: boolean; detail?: string }
+    assert.equal(payload.started, true)
+    assert.equal((payload.detail ?? '').includes('已收到来自'), false)
+    await callbackSettled
+    const after = fs.readFileSync(researchPagePath(project), 'utf8')
+    assert.match(after, /回调后的研究页/)
+    assert.match(after, /回调后在页面写明已处理/)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /回调后在页面写明已处理/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '回调后在页面写明已处理'), true)
+    const later = waitForRun(loop, 15_000, 'later turn did not settle')
+    loop.validate(chatCommand('research-session', '还记得上次约定吗？请继续按约定维护应用。', 'research-later-message'))
+    loop.execute(chatCommand('research-session', '还记得上次约定吗？请继续按约定维护应用。', 'research-later-message'), 2)
+    await later
+    assert.equal(laterSystems.length > 0, true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('reconnecting a session restores the research application page and its agent callback', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+      }, 'shape-research-app')
+    },
+  }
+  const first = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const settled = waitForRun(first, 15_000, 'initial research run did not settle')
+    first.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'))
+    first.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'), 1)
+    await settled
+    first.close()
+    await closeMarketResearchApplications()
+    const restored = new RuntimeLoop({
+      projectDir: project,
+      sessionId: 'research-session',
+      llm,
+      stepDelayMs: 0,
+      streamDelayMs: 0,
+      contextOrganization: { enabled: false },
+      marketResearchProviders: { marketData: fallingBars },
+    })
+    try {
+      const pageUrl = await waitFor('restored application page was not served', 5_000, async () => {
+        const latestFile = path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json')
+        if (!fs.existsSync(latestFile)) return undefined
+        const latest = JSON.parse(fs.readFileSync(latestFile, 'utf8')) as { pageUrl?: string }
+        if (!latest.pageUrl) return undefined
+        try {
+          const page = await fetch(latest.pageUrl)
+          return page.ok ? latest.pageUrl : undefined
+        } catch {
+          return undefined
+        }
+      })
+      const page = await fetch(pageUrl)
+      assert.equal(page.status, 200)
+      assert.match(await page.text(), /研究 000682 近一个月量价/)
+      const called = waitForRun(restored, 15_000, 'restored callback run did not settle')
+      const response = await fetch(`${pageUrl}api/call-agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'reanalyze', text: '请按当前约定再分析一次' }),
+      })
+      assert.equal(response.status, 202)
+      await called
+    } finally {
+      restored.close()
+    }
+  } finally {
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+const liveGlmKey = process.env.BIGMODEL_API_KEY?.trim()
+
+test('a live GLM turn can shape the research application and remember the agreement', { timeout: 120_000, skip: !liveGlmKey }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm = createLlmService({
+    provider: 'custom',
+    protocol: 'chat-completions',
+    model: 'glm-5.3-flash',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    apiKey: liveGlmKey,
+    timeoutMs: 60_000,
+    maxRetries: 1,
+  })
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-live-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const first = waitForRun(loop, 90_000, 'live research run did not settle')
+    const instruction = '研究目标已写入项目：研究 000682 近一个月量价，下跌时在页面标注下跌。请调用 update_research_application，根据这个目标创建或更新行情应用，把约定「下跌时在页面标注下跌」写入 agreements，并让应用自己写出页面。不要只在聊天里总结。'
+    loop.validate(chatCommand('research-live-session', instruction, 'research-live-goal'))
+    loop.execute(chatCommand('research-live-session', instruction, 'research-live-goal'), 1)
+    await first
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /下跌时在页面标注下跌|000682/)
+    const later = waitForRun(loop, 90_000, 'live later turn did not settle')
+    loop.validate(chatCommand('research-live-session', '还记得上次约定吗？请继续按约定维护应用页面。', 'research-live-later'))
+    loop.execute(chatCommand('research-live-session', '还记得上次约定吗？请继续按约定维护应用页面。', 'research-live-later'), 2)
+    await later
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /000682/)
+  } catch (error) {
+    if (error instanceof LlmRequestError) {
+      throw new Error(`live GLM call failed: ${error.message.replaceAll(liveGlmKey ?? '', '[redacted]')}`)
+    }
+    throw error
   } finally {
     loop.close()
     await closeMarketResearchApplications()

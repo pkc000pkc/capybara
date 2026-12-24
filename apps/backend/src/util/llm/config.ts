@@ -90,7 +90,7 @@ export function loadLlmConfig(overrides: Partial<LlmConfig> = {}): LlmConfig {
     baseUrl: overrides.baseUrl ?? optionalEnv('LLM_BASE_URL', 'BASE_URL') ?? system.baseUrl ?? defaults.baseUrl,
     apiKey:
       overrides.apiKey
-      ?? optionalEnv('LLM_API_KEY', 'API_KEY', 'OPENAI_API_KEY')
+      ?? optionalEnv('LLM_API_KEY', 'API_KEY', 'OPENAI_API_KEY', 'BIGMODEL_API_KEY')
       ?? systemCredential(),
     timeoutMs:
       overrides.timeoutMs ??

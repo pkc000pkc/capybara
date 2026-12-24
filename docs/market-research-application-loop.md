@@ -1,12 +1,20 @@
-# Market research application loop
+# 行情研究应用闭环
 
-This note maps the market-research sample (`000682` and any other six-digit ticker) onto the locked Agent ↔ Application loop. The legacy five-step `market_research` tool remains available. The loop itself is `update_research_application` plus the application server under `.capybara/applications/market-research/`.
+这份说明把行情研究样板（`000682` 以及其他六位证券代码）对照到已锁定的 Agent ↔ Application 闭环。旧的五步 `market_research` 工具仍保留。闭环本身走 `update_research_application`，以及项目目录 `.capybara/applications/market-research/` 下的应用服务。
 
-| Check | What the sample does |
+| 验收 | 样板现在做什么 |
 | --- | --- |
-| 1. Natural-language goal | `goal.json` is a persistent goal. The workbench saves the statement before asking the agent, and a later statement revises the same goal. |
-| 2. Agent creates or updates the application | `update_research_application` rewrites `application.json`: pages, rules, name, and the next version (`v1`, `v2`, …). It does not only start or stop a frozen `market-dashboard` `v1`. |
-| 3. Application runs itself | After the agent shapes it, the application server fetches bars, analyzes them with the current rules and agreements, writes `pages/index.html`, and repeats on its own interval. The page can also post `/api/run`. A missing `examples/stock-analysis/000682_analysis.py` no longer blocks the legacy pipeline; a builtin analyzer is written instead. |
-| 4. People read the page | The rendered page carries the goal, agreements, analysis, and data. The workbench opens that page and treats chat as the place to change the goal. |
-| 5. Application calls the agent | Page actions post `/api/call-agent`. That handler starts a real `chat.message.send` run. The workbench “应用呼叫 Agent” button uses the same session-message path. Neither path returns the old fixed acknowledgement. |
-| 6. Outcomes enter context | The tool writes the goal and agreements into the project context entry `行情研究约定`. A later model turn sees that entry, and the next application run follows the stored agreement. |
+| 1. 人用自然语言下达或调整研究目标 | `goal.json` 保存持久目标。工作台先保存这句话，再交给 Agent。同一目标可以修订。 |
+| 2. Agent 创建或更新该 Application | `update_research_application` 重写 `application.json`：页面、规则、名称，以及下一个版本（`v1`、`v2`…）。这不是只启停冻结的 `market-dashboard` `v1`。 |
+| 3. Application 自行拉数、分析并写出页面 | Agent 塑造应用后，应用服务自己拉日线，按当前规则和约定分析，写入 `pages/index.html`，并按自己的间隔再跑。页面也可以 `POST /api/run`。会话重新连接时，已塑造的应用会重新对外提供页面。缺少 `examples/stock-analysis/000682_analysis.py` 时，旧流水线会写入内置分析脚本，不再直接失败。 |
+| 4. 人主要从应用页面看结果 | 页面带有目标、约定、分析和日线。工作台打开这一页；聊天用来改目标。 |
+| 5. 应用能回调 Agent | 页面上的缺数据、改规则、再分析会 `POST /api/call-agent`，宿主据此发出 `chat.message.send` 并真正跑一轮模型。工作台的「应用呼叫 Agent」走同一条会话消息路径。回调之后，Agent 需要把结果写回页面和项目上下文。页面会等待目标修订、应用版本或最近一轮运行变化后刷新。 |
+| 6. 结果进入 context，下一轮还记得约定 | 工具把目标和约定写入项目上下文条目「行情研究约定」。后续模型轮次能看到这条约定；下一次应用自跑会按约定改变页面。 |
+
+## 测试
+
+- `apps/backend/test/market-research-loop.test.ts`：目标持久化、应用版本递增、应用自跑、页面回调、回调后同时写回页面和上下文、重连后恢复页面与回调，以及后续轮次仍能看到约定。
+- `apps/workbench/test/application-agent-callback.test.cjs`：应用会话消息会启动模型运行，不再返回固定回执。
+- 凡是真正调用模型的测试，只从环境变量 `BIGMODEL_API_KEY` 读取智谱密钥，使用仓库已有的 `main-glm` 配置：`glm-5.3-flash`，`https://open.bigmodel.cn/api/paas/v4`。密钥不会写入代码、文档或日志。环境里没有这把密钥时，这些 live 测试跳过。
+
+桌面壳里的整条点击验收需要单独做。后端和 IPC 测试覆盖闭环机制，但不能代替 Electron 窗口里的人工或脚本点击。

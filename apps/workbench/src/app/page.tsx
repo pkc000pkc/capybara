@@ -608,6 +608,7 @@ export default function WorkbenchPage() {
       return { ...current, selectedSessionId: connection.sessionId, sessions };
     });
     void restoreProjectApplication(opaqueDirectoryRef);
+    void refreshResearchApplication(opaqueDirectoryRef);
     return connection;
   }
 
@@ -834,18 +835,25 @@ export default function WorkbenchPage() {
     }).catch(() => {
       // A missing result is a normal state for projects that have not run research.
     });
-    void bridge.loadResearchApplication({ opaqueDirectoryRef }).then((result) => {
-      if (disposed || !result) return;
-      setResearchApplication(result);
-      if (result.goal?.statement) setResearchGoalText((current) => current.trim() ? current : result.goal?.statement ?? "");
-    }).catch(() => {
-      // The application page is absent until the agent shapes it.
-    });
+    void refreshResearchApplication(opaqueDirectoryRef, () => disposed);
     return () => { disposed = true; };
   }, [opaqueDirectoryRef]);
 
   function rememberMarketResearch(result: MarketResearchHostResult) {
     setMarketResearch(result);
+  }
+
+  async function refreshResearchApplication(directoryRef: string, disposed?: () => boolean) {
+    const bridge = window.capybaraDesktop;
+    if (!bridge) return;
+    try {
+      const result = await bridge.loadResearchApplication({ opaqueDirectoryRef: directoryRef });
+      if (!result || disposed?.() || currentOpaqueDirectoryRef.current !== directoryRef) return;
+      setResearchApplication(result);
+      if (result.goal?.statement) setResearchGoalText((current) => current.trim() ? current : result.goal?.statement ?? "");
+    } catch {
+      // The application page is absent until the agent shapes it.
+    }
   }
 
   async function restoreRuntimeBrowserContext(bridge: NonNullable<typeof window.capybaraDesktop>, contexts: Array<{ browserInstanceId?: string; url?: string; allowedOrigins?: string[] }> | undefined) {
@@ -938,10 +946,7 @@ export default function WorkbenchPage() {
           setActivity(current => ({ ...current, branchQuestions: [] }));
           const activeDirectoryRef = currentOpaqueDirectoryRef.current;
           if (activeDirectoryRef) {
-            void bridge.loadResearchApplication({ opaqueDirectoryRef: activeDirectoryRef }).then((result) => {
-              if (!result || currentOpaqueDirectoryRef.current !== activeDirectoryRef) return;
-              setResearchApplication(result);
-            }).catch(() => undefined);
+            void refreshResearchApplication(activeDirectoryRef);
           }
         }
         if (event.type === "tool.call.completed") {
@@ -1463,6 +1468,7 @@ export default function WorkbenchPage() {
         idempotencyKey: `ui:${fromApplication ? "application" : sourceSessionId}:${targetSessionId}:${text}`,
       });
       setSessionMessageResult(result.callbackText);
+      if (fromApplication) void refreshResearchApplication(opaqueDirectoryRef);
       const directory = await bridge.listSessionDirectory({ opaqueDirectoryRef });
       setSessionDirectory(directory);
     } catch (error) {
@@ -1619,6 +1625,7 @@ export default function WorkbenchPage() {
       setExtraMessages((current) => mergeTranscriptMessage(current, { id: `message:${id}`, role: "user", body: instruction, time: "刚刚", status: "queued" }));
       setAppOpen(true);
       setActivityOpen(false);
+      if (opaqueDirectoryRef) void refreshResearchApplication(opaqueDirectoryRef);
       setRuntimeError("研究目标已保存，并已交给 Agent。结果会出现在应用页面，而不是只留在这段聊天里。");
     } catch (error) {
       setRuntimeError(error instanceof Error ? error.message : "研究目标没有交给 Agent");

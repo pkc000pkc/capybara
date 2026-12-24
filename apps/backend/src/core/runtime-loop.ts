@@ -93,6 +93,8 @@ import { createEastmoneyMarketDataProvider } from '#core/market-data-eastmoney-p
 import {
   addResearchAgreement,
   loadResearchGoal,
+  closeMarketResearchApplication,
+  loadShapedResearchApplication,
   marketResearchApplicationFor,
   rememberResearchContextEntry,
   researchAgentInstruction,
@@ -1046,6 +1048,7 @@ export class RuntimeLoop extends Loop {
     } catch (error) { this.close(); throw error }
     this.contextBuilder.onRender((event) => this.handleContextRender(event))
     this.projectResources.onChange((change) => this.handleProjectResourceChange(change))
+    this.restoreResearchApplication()
   }
 
   override close(): void {
@@ -1066,6 +1069,7 @@ export class RuntimeLoop extends Loop {
     this.projectResources.close()
     this.projectContextStore.close()
     this.waitStore?.close()
+    if (!this.childAgentMode) void closeMarketResearchApplication(this.projectDir)
   }
 
   /** Desktop/service shutdown can await transport and child-process teardown. */
@@ -13672,6 +13676,21 @@ export class RuntimeLoop extends Loop {
       .map((message) => message.content.map((part) => part.text).join('\n'))
       .join('\n')
     return /update_research_application|行情|研究目标|市场研究|market[-_ ]research|\b\d{6}\b/iu.test(recent)
+  }
+
+  /** Reattach a previously shaped research application so its page can call this session after reconnect. */
+  private restoreResearchApplication(): void {
+    if (this.childAgentMode) return
+    try {
+      if (!loadResearchGoal(this.projectDir) || !loadShapedResearchApplication(this.projectDir)) return
+    } catch {
+      return
+    }
+    const application = marketResearchApplicationFor(this.projectDir, {
+      providers: this.researchProviders(),
+      onAgentRequest: (request) => Promise.resolve(this.enqueueResearchAgentRun(request)),
+    })
+    void application.ensureServing().catch(() => undefined)
   }
 
   private researchProviders(): MarketResearchProviders {
