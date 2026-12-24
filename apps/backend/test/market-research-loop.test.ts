@@ -687,6 +687,178 @@ test('an application callback writes the result back to the page and to context,
   }
 })
 
+test('a research callback settles when finish omits completionCheck after the writeback', { timeout: 30_000 }, async () => {
+  await assertCallbackSettles((request, binding) => ({
+    provider: 'custom',
+    model: 'loop-test',
+    finishReason: 'stop',
+    raw: {},
+    text: JSON.stringify({
+      binding,
+      decision: 'finish',
+      userMessage: '回调已处理，页面和上下文都已写回。',
+      completionCheck: null,
+    }),
+  }))
+})
+
+test('a research callback settles when continue only restates the completed writeback', { timeout: 30_000 }, async () => {
+  await assertCallbackSettles((request, binding) => ({
+    provider: 'custom',
+    model: 'loop-test',
+    finishReason: 'stop',
+    raw: {},
+    text: JSON.stringify({
+      envelopeVersion: 2,
+      binding,
+      decision: 'continue',
+      userMessage: '回调已经交付，页面和上下文都已写回。',
+      actions: [],
+      planProposal: null,
+      candidateDiffs: [],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: null,
+      completionCheck: null,
+    }),
+  }))
+})
+
+test('a finish without completionCheck does not settle before the research writeback', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+      assert.ok(match)
+      return {
+        provider: 'custom',
+        model: 'loop-test',
+        finishReason: 'stop',
+        raw: {},
+        text: JSON.stringify({
+          envelopeVersion: 2,
+          binding: JSON.parse(match[0]),
+          decision: 'finish',
+          userMessage: '还没有更新应用。',
+          actions: [],
+          planProposal: null,
+          candidateDiffs: [],
+          evidenceRequests: [],
+          uncertainties: [],
+          waitSpec: null,
+          completionCheck: null,
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价', updatedBy: 'human' })
+    const failed = waitForRunFailure(loop, 15_000, 'incomplete finish settled without a writeback')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-incomplete-finish'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-incomplete-finish'), 1)
+    await failed
+    assert.equal(fs.existsSync(researchPagePath(project)), false)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+async function assertCallbackSettles(finish: (request: LlmChatRequest, binding: RuntimeRequestBinding) => LlmChatResponse): Promise<void> {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      if (last?.role === 'tool') {
+        const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        assert.ok(match)
+        return finish(request, JSON.parse(match[0]) as RuntimeRequestBinding)
+      }
+      if (/应用回叫|回叫类型/.test(userText)) {
+        return toolCall('update_research_application', {
+          agreements: ['回调后在页面写明已处理'],
+          pages: [{ page_id: 'home', title: '回调后的研究页', sections: ['goal', 'agreements', 'summary', 'data'] }],
+        }, 'callback-settle-shape')
+      }
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-research-app')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-goal-message'), 1)
+    await first
+    const pageUrl = await waitFor('application page was not served', 5_000, async () => {
+      const stateFile = path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json')
+      if (!fs.existsSync(stateFile)) return undefined
+      const latest = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { pageUrl?: string }
+      return latest.pageUrl
+    })
+    const callbackSettled = waitForRun(loop, 15_000, 'callback run did not settle')
+    const response = await fetch(`${pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    await callbackSettled
+    const page = fs.readFileSync(researchPagePath(project), 'utf8')
+    assert.match(page, /回调后在页面写明已处理/)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /回调后在页面写明已处理/)
+    assert.equal(loop.exportState().snapshot.run.status, 'completed')
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+}
+
+function waitForRunFailure(loop: RuntimeLoop, timeoutMs: number, label: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label}: ${JSON.stringify(loop.exportState().snapshot.run)}`)), timeoutMs)
+    const unsubscribe = loop.onEvent((event) => {
+      if (event.type !== 'run.state.changed') return
+      if (event.payload.status === 'failed') {
+        clearTimeout(timer)
+        unsubscribe()
+        resolve()
+      } else if (event.payload.status === 'completed') {
+        clearTimeout(timer)
+        unsubscribe()
+        reject(new Error(label))
+      }
+    })
+  })
+}
+
 test('reconnecting a session restores the research application page and its agent callback', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)

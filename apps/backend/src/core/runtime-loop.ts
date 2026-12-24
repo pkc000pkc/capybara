@@ -6001,6 +6001,7 @@ export class RuntimeLoop extends Loop {
           parseModelOutput(candidate.text)
           return undefined
         } catch (error) {
+          if (this.recoverCompletedResearchDelivery(candidate.text, requestBinding)) return undefined
           if (error instanceof CompletionProposalError || error instanceof ContextDiffProposalError || error instanceof ControlEnvelopeFieldError
             || error instanceof ControlPayloadError) return { recovery: 'runtime' }
           if (controlOnlyRequest && PRINTED_TOOL_CALLS.test(candidate.text.trim())) return { recovery: 'runtime' }
@@ -6399,7 +6400,7 @@ export class RuntimeLoop extends Loop {
     const trimmedResponse = controlText.trim()
     try {
       if (!trimmedResponse) throw new Error('LLM returned neither text nor tool calls')
-      output = parseModelOutput(controlText)
+      output = this.recoverCompletedResearchDelivery(controlText, requestBinding) ?? parseModelOutput(controlText)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const payloadRepair = error instanceof ControlPayloadError
@@ -8297,6 +8298,71 @@ export class RuntimeLoop extends Loop {
     }
     this.taskControl.uncertainties = [...uncertainties.values()]
     this.taskControl.stateRevision += 1
+  }
+
+  /** After a research callback has already written the page and context, accept a
+   * finish whose completionCheck is still null, or a continue that only restates
+   * that delivery. Incomplete work is left for the normal schema repair. */
+  private recoverCompletedResearchDelivery(text: string, binding: RuntimeRequestBinding): ModelOutput | undefined {
+    if (!this.researchCallbackWritebackComplete()) return undefined
+    let value: unknown
+    try {
+      const trimmed = text.trim()
+      const fenced = trimmed.match(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/)
+      value = JSON.parse(fenced ? fenced[1]!.trim() : trimmed)
+    } catch {
+      return undefined
+    }
+    if (!isObject(value) || typeof value.decision !== 'string') return undefined
+    const userMessage = typeof value.userMessage === 'string' ? value.userMessage.trim() : ''
+    if (!userMessage) return undefined
+    const finishWithoutCheck = value.decision === 'finish' && (value.completionCheck === null || value.completionCheck === undefined)
+    const continueRestatesDelivery = value.decision === 'continue' && !(typeof value.reasoningNextStep === 'string' && value.reasoningNextStep.trim())
+    if (!finishWithoutCheck && !continueRestatesDelivery) return undefined
+    if (Array.isArray(value.actions) && value.actions.length > 0) return undefined
+    if (Array.isArray(value.uncertainties) && value.uncertainties.some((item) => isObject(item) && item.blocking === true)) return undefined
+    try {
+      return parseModelOutput(JSON.stringify({
+        envelopeVersion: 2,
+        binding,
+        decision: 'finish',
+        userMessage,
+        actions: [],
+        planProposal: null,
+        candidateDiffs: [],
+        evidenceRequests: [],
+        uncertainties: [],
+        waitSpec: null,
+        completionCheck: {
+          taskId: binding.taskId,
+          requiredEvidenceRefs: [],
+          requiredActions: [],
+          unresolvedUncertaintyIds: [],
+          summary: userMessage,
+        },
+      }))
+    } catch {
+      return undefined
+    }
+  }
+
+  private researchCallbackWritebackComplete(): boolean {
+    const runId = this.run.runId
+    const updated = this.timeline.some((step) => {
+      if (step.type !== 'tool' || step.status !== 'success' || step.detail?.ok !== true) return false
+      if (step.detail?.toolName !== 'update_research_application') return false
+      const receipt = step.detail.executionReceipt
+      return !runId || !isObject(receipt) || receipt.runId === runId
+    })
+    if (!updated) return false
+    const page = path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html')
+    if (!fs.existsSync(page) || !fs.readFileSync(page, 'utf8').trim()) return false
+    if (!loadResearchGoal(this.projectDir)) return false
+    if (this.pendingToolCalls.size || this.pendingWorkflowCalls.size) return false
+    if (this.taskControl.uncertainties.some((item) => item.blocking)) return false
+    if (this.missingRuntimeCompletionActions(this.taskControl.requiredActions).length) return false
+    if (this.missingCompletionEvidence(this.taskControl.requiredEvidenceRefs).length) return false
+    return this.projectContextDocumentEngine.snapshot().information.some((entry) => entry.status === 'active')
   }
 
   private validateTaskCompletion(envelope: RuntimeEnvelope | undefined, correlationId: string): void {

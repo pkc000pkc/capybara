@@ -23,5 +23,6 @@
 - 若模型返回从 `binding` 开始、缺少 `envelopeVersion` 或空数组的 finish 对象，运行时会补成 ControlEnvelopeV2。`completionCheck.requiredEvidenceRefs` 里若误写了已完成的 `call:` 回执，且这些回执不是文档证据 ID，运行时会去掉它们；可见工具结果足够时可以用 `[]`。
 - 工作流断言会把常见的 JavaScript 谓词（`===`、`!==`、`&&`、`||`、`.includes`）改写成 JSONata。断言根已经是步骤输入、但路径仍写成 `input.` 时，只有该前缀路径在步骤输入上不存在，才会按包装后的输入再求值。条件本身为假时，断言仍然失败。
 - 模型用 `runtime/deadline` 等待自己创建的 deadline 时，运行时按已有的 `deadline` 等待处理。其他不受支持的等待会要求模型修复协议，可以结束任务或改用受支持的等待，而不会在页面已经写出后直接让整次运行失败。
+- 研究回调已经写回页面和上下文后，如果 finish 缺少 `completionCheck`，运行时会用当前 binding 和已登记回执补成有效的完成检查。页面还没写回时，这种 finish 不会被接受。回调写回后，只复述已完成交付的 continue 也会收口，不会因为缺少新的 reasoning step 让整次运行失败。
 
 桌面壳里的整条点击验收需要单独做。后端和 IPC 测试覆盖闭环机制，但不能代替 Electron 窗口里的人工或脚本点击。
