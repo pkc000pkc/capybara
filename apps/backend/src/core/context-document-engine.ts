@@ -166,6 +166,8 @@ export interface ProjectionProfile {
   sectionOrder?: ContextSectionKind[]
   includeSections?: ContextSectionKind[]
   pinnedEntryIds?: string[]
+  /** Keep a pinned entry visible by shortening only its projected body. The stored entry stays complete. */
+  truncatePinnedEntries?: boolean
   /** Heading identities to expose before optional entries, including empty edit destinations. */
   pinnedHeadingIds?: readonly string[]
   /**
@@ -1423,6 +1425,7 @@ export class ContextDocumentEngine {
       const byId = new Map(allNodes.map((node) => [node.id, node]))
       const nodePositions = new Map(allNodes.map((node, index) => [node.id, index]))
       const entries = new Map(information.map((entry) => [entry.id, entry]))
+      const projectedBodies = new Map<string, string>()
       const render = (ids: string[], headings: string[]) => {
         const visible = new Set(['information', ...ids, ...headings])
         for (const id of [...visible]) { let parent = byId.get(id)?.parentId; while (parent) { visible.add(parent); parent = byId.get(parent)?.parentId } }
@@ -1450,7 +1453,7 @@ export class ContextDocumentEngine {
           const node = byId.get(id)!, entry = entries.get(id)
           if (entry) {
             const metadata = profile.compactReferences ? informationReference(entry, encodeEvidence) : `${entryMarker(id)}\n${informationMetaMarker(entry)}`
-            return `${metadata}\n${entry.body}`
+            return `${metadata}\n${projectedBodies.get(id) ?? entry.body}`
           }
           const children = (visibleChildren.get(id) ?? []).map((child) => renderNode(child, depth + 1)).join('\n\n')
           return `${id === 'information' ? '' : `${'#'.repeat(Math.min(depth + 1, 6))} ${node.title}\n`}${children}`.trim()
@@ -1469,7 +1472,33 @@ export class ContextDocumentEngine {
         } : { version: 1, nodes }
         return { nodes, value: `${sectionHeader('information')}\n<!-- capybara:tree data=${JSON.stringify(layout).replaceAll('-->', '--\\u003e')} -->\n${body}`.trimEnd() }
       }
-      const addEntry = (id: string) => { if (fitsChunk(render([...selected, id], selectedHeadings).value)) selected.push(id) }
+      const addEntry = (id: string) => {
+        if (fitsChunk(render([...selected, id], selectedHeadings).value)) {
+          selected.push(id)
+          return
+        }
+        const entry = entries.get(id)
+        if (!profile.truncatePinnedEntries || !pinnedEntries.has(id) || !entry) return
+        const marker = '\n[projected excerpt; full entry remains stored]'
+        let low = 0
+        let high = entry.body.length
+        let best = ''
+        while (low <= high) {
+          const mid = Math.floor((low + high) / 2)
+          const excerpt = `${entry.body.slice(0, mid)}${marker}`
+          projectedBodies.set(id, excerpt)
+          if (fitsChunk(render([...selected, id], selectedHeadings).value)) {
+            best = excerpt
+            low = mid + 1
+          } else high = mid - 1
+        }
+        if (!best) {
+          projectedBodies.delete(id)
+          return
+        }
+        projectedBodies.set(id, best)
+        selected.push(id)
+      }
       const addHeading = (id: string) => { if (fitsChunk(render(selected, [...selectedHeadings, id]).value)) selectedHeadings.push(id) }
       // Keep required facts first, then preserve the addresses used by layout edits.
       for (const entry of information) if (pinnedEntries.has(entry.id)) addEntry(entry.id)

@@ -15,6 +15,15 @@ export type WorkbenchChatFrame = {
   }
 }
 
+/** A project application can be written by a run in another session of the same project. */
+export function researchApplicationRefreshFromOtherSession(event: { type?: string; sessionId?: string; payload?: unknown }, observedSessionId: string | null): boolean {
+  if (!observedSessionId || !event.sessionId || observedSessionId === event.sessionId) return false
+  if (event.type === 'tool.call.completed') return true
+  if (event.type !== 'run.state.changed') return false
+  const status = (event.payload as { status?: string } | undefined)?.status
+  return status === 'cancelled' || status === 'completed' || status === 'failed' || status === 'paused'
+}
+
 export type WorkbenchRuntimeEvent = {
   version?: number
   kind?: 'event'

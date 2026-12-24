@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { workbenchMenus, type WorkbenchApplication, type WorkbenchApplicationBlock, type WorkbenchProject, type WorkbenchThreadEntry } from "@/app/workbench-data";
 import type { ApplicationInstanceView, ApplicationReceiptView, ApplicationRuntimeStatus, BrowserSessionEvent, BrowserSessionState, MarketResearchHostResult, ProductCapabilityStatus, RegisteredProject, ResearchApplicationView, SessionDirectorySnapshot } from "@/app/workbench-bridge";
-import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
+import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
 
 import { activityRows, activityStatus, activityTime, type ActivityRow } from "./runtime-activity";
 import { RuntimeActivityRows } from "./runtime-activity-view";
@@ -893,7 +893,13 @@ export default function WorkbenchPage() {
           if (session?.id) { observedSession.current = session.id; observedRuntime.current = senderRuntimeId; setRuntimeSessionId(session.id); setRuntimeError(null); }
           return;
         }
-        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) return;
+        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) {
+          if (researchApplicationRefreshFromOtherSession(event, observedSession.current)) {
+            const activeDirectoryRef = currentOpaqueDirectoryRef.current;
+            if (activeDirectoryRef) void refreshResearchApplication(activeDirectoryRef);
+          }
+          return;
+        }
         if (event.type === "runtime.context.documents.updated") {
           if (observedRuntime.current !== senderRuntimeId) return;
           const { contextDocumentView, projectContextDocumentView } = event.payload as EventPayloadMap["runtime.context.documents.updated"];
@@ -955,6 +961,7 @@ export default function WorkbenchPage() {
           if (result) { rememberMarketResearch(result); setActivityOpen(false); setAppOpen(true); setAppTab("plan"); }
           const activeDirectoryRef = currentOpaqueDirectoryRef.current;
           if (activeDirectoryRef) {
+            void refreshResearchApplication(activeDirectoryRef);
             void bridge.projectApi<{ revision?: number; items?: ProjectArtifactView[] }>({ opaqueDirectoryRef: activeDirectoryRef, path: "/api/resources/artifacts" })
               .then((artifacts) => setProjectArtifacts(Array.isArray(artifacts.items) ? artifacts.items : []))
               .catch(() => undefined);

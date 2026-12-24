@@ -5996,6 +5996,7 @@ export class RuntimeLoop extends Loop {
         includeTools: false,
         includeSections: ['information', 'candidates'],
         pinnedEntryIds: pinnedProject,
+        truncatePinnedEntries: true,
         pinnedHeadingIds: pinnedProjectHeadings,
         sectionOrder: ['information', 'candidates', 'messages', 'system', 'tools'],
       })
@@ -6008,6 +6009,7 @@ export class RuntimeLoop extends Loop {
         includeTools: false,
         includeSections: ['information', 'candidates'],
         pinnedEntryIds: pinnedSession,
+        truncatePinnedEntries: true,
         pinnedHeadingIds: pinnedSessionHeadings,
         excludeCandidateIds: excludedCandidateIds,
         ...(fileHistory ? { candidateBodyReferences: fileHistory.bodyReferences, resourceLoadCandidateIds: fileHistory.resourceLoadCandidateIds } : {}),

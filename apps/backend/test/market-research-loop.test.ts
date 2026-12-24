@@ -811,6 +811,100 @@ test('a research follow-up under the organization estimate still fits the serial
   }
 })
 
+test('research continues after organization commits entries that do not fit the projection', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  let organized = 0
+  const organizer: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'organizer-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      organized += 1
+      const input = JSON.parse(request.messages[1]!.content) as {
+        snapshotId: string
+        sources: Array<{ id: string; origin?: string; text?: string; hostMetadata?: boolean }>
+        canProposeCoverage?: boolean
+        coverageGroups?: Array<{ id: string }>
+        retainedMessageIds?: string[]
+        previousProposalKeys?: string[]
+      }
+      const observations: Array<Record<string, unknown>> = []
+      const diffProposals: Array<Record<string, unknown>> = []
+      const archiveProposals: Array<Record<string, unknown>> = []
+      for (const [index, source] of input.sources.entries()) {
+        if (source.origin === 'tool' && source.text) {
+          observations.push({ id: `obs-${index}`, sourceRefs: [source.id], normalizedContent: `${'组织后的研究记录。'.repeat(1800)}${source.text.slice(0, 80)}` })
+          diffProposals.push({ scope: 'session', sourceObservationId: `obs-${index}`, operation: 'add_entry', headingPath: ['研究记录'], idempotencyKey: `${input.snapshotId}:diff:${index}` })
+        } else if (source.origin !== 'user') {
+          archiveProposals.push({ id: `${input.snapshotId}:archive:${index}`, sourceRefs: [source.id], reason: '原始执行轨迹保持可召回' })
+        }
+      }
+      return {
+        provider: 'custom', model: 'organizer-test', raw: {}, finishReason: 'stop',
+        text: JSON.stringify({
+          organizationVersion: 1, snapshotId: input.snapshotId, mode: 'organize', observations, diffProposals, archiveProposals,
+          recallProposals: [], uncertainties: [],
+          coverageProposal: input.canProposeCoverage ? {
+            groupIds: (input.coverageGroups ?? []).map((group) => group.id),
+            retainedMessageIds: input.retainedMessageIds ?? [],
+            proposalKeys: [...(input.previousProposalKeys ?? []), ...diffProposals.map((proposal) => proposal.idempotencyKey), ...archiveProposals.map((proposal) => proposal.id)],
+          } : null,
+        }),
+      }
+    },
+  }
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(request)
+      const last = request.messages.at(-1)
+      if (requests.length === 1) {
+        return toolCall('update_research_application', {
+          goal: '研究 000682 近一个月量价',
+          agreements: ['下跌时在页面标注下跌'],
+          pages: [{ page_id: 'home', title: '000682 量价研究应用', sections: ['goal', 'decline', 'data'] }],
+        }, 'shape-before-organization')
+      }
+      if (last?.role === 'tool' && requests.length <= 4) {
+        const artifactId = [...(request.messages)].reverse().find((message) => message.role === 'tool')?.content.match(/"artifact_id":"([^"]+)"/)?.[1]
+          ?? [...(request.messages)].reverse().find((message) => message.role === 'tool')?.content.match(/artifact-[a-z0-9-]+/)?.[0]
+        if (artifactId) return toolCall('read_runtime_artifact', { artifact_id: artifactId, offset: 0, limit: 40 }, `read-page-${requests.length}`)
+      }
+      return ask(request)
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: true, minGroups: 2, llm: organizer },
+    marketResearchProviders: { marketData: fallingBars },
+    applicationHost: async () => ({ ok: true }),
+    browserHost: async () => ({ ok: true }),
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 20_000, 'organized research follow-up did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-organization-projection'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-organization-projection'), 1)
+    await settled
+    assert.equal(organized > 0, true)
+    assert.equal((loop.exportState().contextHistory?.coverage.coveredThrough ?? 0) > 0, true)
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /000682/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '下跌时在页面标注下跌'), true)
+    assert.equal(loop.exportState().snapshot.run.failure?.code === 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', false)
+    const storedEntries = loop.exportState().contextDocument?.information ?? []
+    assert.equal(storedEntries.some((entry) => entry.body.includes('组织后的研究记录。'.repeat(20)) && !entry.body.includes('projected excerpt')), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a research page without a title still writes the application page', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)
