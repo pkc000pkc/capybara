@@ -364,6 +364,102 @@ test('bounded research tool rounds keep a user message for GLM', { timeout: 20_0
   }
 })
 
+test('restored user turns still fit the default input budget after a large latest tool round', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  let activeLoop: RuntimeLoop | undefined
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const mainRequest = (request.tools?.length ?? 0) > 0
+        && request.messages.some((message) => message.role === 'user' && message.content.includes('请按我的研究目标更新行情应用'))
+      if (!mainRequest) {
+        return { provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'stop', raw: {} }
+      }
+      requests.push(request)
+      assert.equal(request.messages.some((message) => message.role === 'user' && message.content.trim()), true)
+      const body = JSON.stringify({
+        messages: request.messages, tools: request.tools, responseFormat: request.responseFormat,
+        reasoningEffort: request.reasoningEffort, thinking: request.thinking, maxTokens: request.maxTokens,
+      })
+      const inputTokens = Math.ceil(body.length / 4)
+      assert.equal(inputTokens + 2_000 <= 16_000, true, `request exceeded the default window: ${inputTokens}`)
+      const lastTool = [...request.messages].reverse().find((message) => message.role === 'tool')
+      if (requests.length === 1) {
+        return {
+          ...toolCall('update_research_application', {
+            goal: '研究 000682 近一个月量价',
+            agreements: ['下跌时在页面标注下跌'],
+          }, 'shape-budget-fit'),
+          reasoningContent: '先写出应用，再读取大块观察记录。'.repeat(200),
+        }
+      }
+      if (requests.length <= 6) {
+        const artifacts = activeLoop?.exportState().snapshot.artifacts
+        const items = Array.isArray(artifacts) ? artifacts : artifacts?.items
+        const requestArtifact = [...(items ?? [])].reverse().find((item: { meta?: { kind?: string }; kind?: string }) => (item.meta?.kind ?? item.kind) === 'model-request')
+        const artifactId = requestArtifact?.meta?.id ?? requestArtifact?.id
+        assert.equal(typeof artifactId, 'string')
+        return {
+          ...toolCall('read_runtime_artifact', { artifact_id: artifactId, offset: 0, limit: 8000 }, `read-budget-fit-${requests.length}`),
+          reasoningContent: '继续读取完整观察记录。'.repeat(200),
+        }
+      }
+      const match = request.messages.map((message) => message.content).join('\n').match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+      assert.ok(match)
+      const binding = JSON.parse(match[0]) as RuntimeRequestBinding
+      return {
+        provider: 'custom',
+        model: 'glm-5.3-flash',
+        finishReason: 'stop',
+        raw: {},
+        text: JSON.stringify({
+          envelopeVersion: 2,
+          binding,
+          decision: 'finish',
+          userMessage: '已按约定更新行情应用页面。',
+          actions: [],
+          planProposal: null,
+          candidateDiffs: [],
+          evidenceRequests: [],
+          uncertainties: [],
+          waitSpec: null,
+          completionCheck: { taskId: binding.taskId, requiredEvidenceRefs: [], requiredActions: [], unresolvedUncertaintyIds: [], summary: '应用已写出页面' },
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  activeLoop = loop
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 15_000, 'bounded research run exceeded the default input budget')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-budget-fit-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-budget-fit-message'), 1)
+    await settled
+    assert.ok(requests.length >= 6)
+    const later = requests.at(-1)!
+    assert.equal(later.messages.some((message) => message.role === 'user'), true)
+    assert.equal(requests.some((request) => request.messages.some((message) => message.role === 'tool')), true)
+    assert.equal(later.messages.some((message) => message.role === 'tool'), true)
+    assert.equal(requests.some((request) => request.messages.some((message) => message.role === 'user')
+      && request.messages.some((message) => message.role === 'tool' && message.content.includes('abbreviated'))), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a later agent turn remembers the agreement and the application page follows it', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)

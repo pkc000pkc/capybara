@@ -5278,7 +5278,7 @@ export class RuntimeLoop extends Loop {
     // request guard after the complete request envelope is serialized.
     const maxTokens = Math.max(
       0,
-      Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128,
+      Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 512,
     )
     if (this.contextOrganization.enabled) {
       const complete = [system, ...groups.flat()]
@@ -5302,8 +5302,19 @@ export class RuntimeLoop extends Loop {
       }
     }
     const selected: LlmMessage[] = []
+    const latestToolGroup = [...groups].reverse().find((group) => group[0]?.role === 'assistant' && (group[0].toolCalls?.length ?? 0) > 0)
+    const newest = groups[groups.length - 1]
+    // Keep the newest group and the latest tool round even if they do not fit
+    // yet. Compaction can shrink their bodies without dropping the round.
+    const pinned = new Set<LlmMessage[]>()
+    if (newest) pinned.add(newest)
+    if (latestToolGroup) pinned.add(latestToolGroup)
     for (let index = groups.length - 1; index >= 0; index -= 1) {
       const group = groups[index] ?? []
+      if (pinned.has(group)) {
+        selected.unshift(...group)
+        continue
+      }
       const candidate = [...group, ...selected]
       if (this.estimatedModelInputTokens([boundedSystem, ...candidate], tools) > maxTokens) break
       selected.unshift(...group)
@@ -5311,21 +5322,83 @@ export class RuntimeLoop extends Loop {
     // Dropping the oldest group can remove the only user turn. GLM then
     // rejects the next request as illegal messages (HTTP 400 / 1214).
     const retained = retainLatestUserTurn(history, selected)
-    if (retained.length === selected.length) return [boundedSystem, ...retained]
-    const user = retained[0]!
-    let tail = retained.slice(1)
-    while (tail.length > 0 && this.estimatedModelInputTokens([boundedSystem, user, ...tail], tools) > maxTokens) {
-      const first = tail[0]
-      if (first?.role === 'assistant' && (first.toolCalls?.length ?? 0) > 0) {
-        let drop = 1
-        while (tail[drop]?.role === 'tool') drop += 1
-        if (drop >= tail.length) break
-        tail = tail.slice(drop)
+    return this.fitBoundedHistory(boundedSystem, retained, tools, maxTokens)
+  }
+
+  private fitBoundedHistory(
+    system: LlmMessage,
+    history: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    maxTokens: number,
+  ): LlmMessage[] {
+    let boundedSystem = system
+    let view = [...history]
+    const fits = () => this.estimatedModelInputTokens([boundedSystem, ...view], tools) <= maxTokens
+    const latestToolIndex = () => {
+      for (let index = view.length - 1; index >= 0; index -= 1) {
+        if (view[index]?.role === 'assistant' && (view[index]?.toolCalls?.length ?? 0) > 0) return index
+      }
+      return -1
+    }
+    while (!fits()) {
+      const userIndex = view.findIndex((message) => message.role === 'user')
+      const latest = latestToolIndex()
+      const dropIndex = view.findIndex((_, index) => index !== userIndex && (latest < 0 || index < latest))
+      if (dropIndex < 0) break
+      const drop = view[dropIndex]
+      if (drop?.role === 'assistant' && (drop.toolCalls?.length ?? 0) > 0) {
+        let end = dropIndex + 1
+        while (view[end]?.role === 'tool') end += 1
+        view.splice(dropIndex, end - dropIndex)
         continue
       }
-      tail = tail.slice(1)
+      view.splice(dropIndex, 1)
     }
-    return [boundedSystem, user, ...tail]
+    if (!fits()) {
+      const latest = latestToolIndex()
+      view = view.map((message, index) => index < latest || latest < 0 ? this.compactOutboundToolMessage(message) : message)
+    }
+    if (!fits()) {
+      const latest = latestToolIndex()
+      view = view.map((message, index) => index >= latest && latest >= 0 ? this.compactOutboundToolMessage(message) : message)
+    }
+    if (!fits()) {
+      view = view.map((message) => message.role === 'assistant' && message.reasoningContent
+        ? { ...message, reasoningContent: message.reasoningContent.slice(0, 240) }
+        : message)
+    }
+    if (!fits()) {
+      const overflow = this.estimatedModelInputTokens([boundedSystem, ...view], tools) - maxTokens
+      const maxCharacters = Math.max(512, boundedSystem.content.length - overflow * 4)
+      if (maxCharacters < boundedSystem.content.length) {
+        const headCharacters = Math.floor(maxCharacters * 0.65)
+        const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+        boundedSystem = {
+          ...boundedSystem,
+          content: `${boundedSystem.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? boundedSystem.content.slice(-tailCharacters) : ''}`,
+        }
+      }
+    }
+    return [boundedSystem, ...view]
+  }
+
+  private compactOutboundToolMessage(message: LlmMessage): LlmMessage {
+    if (message.role !== 'tool' || message.content.length <= 240) return message
+    let artifactId: string | undefined
+    try {
+      const value = JSON.parse(message.content) as { artifact_id?: unknown; runtime_receipt?: { resultArtifactId?: unknown } }
+      if (typeof value.artifact_id === 'string') artifactId = value.artifact_id
+      else if (typeof value.runtime_receipt?.resultArtifactId === 'string') artifactId = value.runtime_receipt.resultArtifactId
+    } catch { /* Keep a short preview even when the tool body is not JSON. */ }
+    return {
+      ...message,
+      content: JSON.stringify({
+        abbreviated: true,
+        ...(artifactId ? { artifact_id: artifactId } : {}),
+        preview: message.content.slice(0, 160),
+        instruction: 'This tool result was compacted to keep the request inside the input budget. Use read_runtime_artifact if the full result is still required.',
+      }),
+    }
   }
 
   /** A reference already present verbatim in the active Skill needs one body.
