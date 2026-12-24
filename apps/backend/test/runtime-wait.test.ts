@@ -68,6 +68,39 @@ test('a real wait requires every correlation, deduplicates signals and cannot be
   } finally { f.close() }
 })
 
+test('a runtime/deadline wait uses the created deadline and an unsupported wait can be repaired', async () => {
+  let calls = 0
+  const deadline = fixture(request => {
+    if (++calls === 1) return call('create_wait_deadline', 'timer-alias', { timeout_ms: 400 })
+    if (calls === 2) {
+      const result = JSON.parse(request.messages.find(message => message.role === 'tool' && message.name === 'create_wait_deadline')!.content).result
+      return reply(request, { decision: 'wait', waitSpec: { reason: '等待观察窗口结束', signalType: 'runtime', correlationIds: [result.deadlineRef], condition: { eventType: 'runtime/deadline', status: 'expired' }, deadlineRef: result.deadlineRef } })
+    }
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('timed_out'))
+    return finish(request)
+  })
+  try {
+    const done = deadline.until('completed'); deadline.start(); await done
+    assert.equal(calls, 3)
+    assert.equal(deadline.loop.exportState().snapshot.waits!.subscriptions[0]!.status, 'timed_out')
+    assert.equal(deadline.loop.exportState().snapshot.waits!.subscriptions[0]!.spec.condition.eventType, 'deadline')
+  } finally { deadline.close() }
+
+  let repairs = 0
+  const unsupported = fixture(request => {
+    if (++repairs === 1) {
+      return reply(request, { decision: 'wait', waitSpec: { reason: '等待未知运行时事件', signalType: 'runtime', correlationIds: ['missing-event'], condition: { eventType: 'runtime/unknown' }, deadlineRef: null } })
+    }
+    assert.match(request.messages.map(message => message.content).join('\n'), /WAIT_RUNTIME_EVENT_UNSUPPORTED/)
+    return finish(request)
+  })
+  try {
+    const done = unsupported.until('completed'); unsupported.start(); await done
+    assert.equal(repairs, 2)
+    assert.equal(unsupported.loop.exportState().snapshot.run.status, 'completed')
+  } finally { unsupported.close() }
+})
+
 test('a host-clock deadline resumes with timed_out and never claims business success', async () => {
   let calls = 0, expiresAt = 0
   const f = fixture(request => {

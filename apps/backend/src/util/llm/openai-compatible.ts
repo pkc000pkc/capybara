@@ -126,8 +126,22 @@ function completionTokenParameter(model: string, maxTokens: number | undefined):
     : { max_tokens: maxTokens }
 }
 
+/** GLM-5.3/5.4 force thinking on. `disabled` or `none` is rejected as an illegal parameter. */
+function glmForcedThinkingModel(model: string): boolean {
+  return /^glm-5\.[34](?:-|$)/i.test(model)
+}
+
 function chatModelCompatibilityParameters(model: string, request: Pick<LlmChatRequest, 'maxTokens' | 'reasoningEffort' | 'thinking'>): Record<string, unknown> {
   const parameters: Record<string, unknown> = completionTokenParameter(model, request.maxTokens)
+  if (glmForcedThinkingModel(model)) {
+    // Thinking cannot be turned off. The provider default effort is `max`,
+    // which consumes a small reserved output budget before any visible tool
+    // call or JSON envelope is written. Use the lowest legal effort unless
+    // the caller explicitly asked for a stronger legal value.
+    parameters.thinking = { type: 'enabled' }
+    parameters.reasoning_effort = request.reasoningEffort === 'high' ? 'high' : 'low'
+    return parameters
+  }
   if (request.reasoningEffort !== undefined) parameters.reasoning_effort = request.reasoningEffort
   else if (/^(?:gpt-[56]|o\d)/i.test(model)) parameters.reasoning_effort = 'none'
   if (request.thinking !== undefined) parameters.thinking = request.thinking
@@ -782,6 +796,7 @@ interface OpenAiResponse {
     finish_reason?: string
     message?: {
       content?: string
+      reasoning_content?: string
       tool_calls?: Array<{
         id?: string
         function?: { name?: string; arguments?: string }
@@ -838,11 +853,15 @@ interface ChatCompletionChunk {
     finish_reason?: string | null
     delta?: {
       content?: string | null
+      reasoning_content?: string | null
       tool_calls?: Array<{
         index?: number
         id?: string
         function?: { name?: string; arguments?: string }
       }>
+    }
+    message?: {
+      reasoning_content?: string | null
     }
   }>
   usage?: OpenAiResponse['usage']
@@ -1033,29 +1052,46 @@ function codexLikeResponsesInput(messages: LlmChatRequest['messages']): unknown[
   })
 }
 
-function chatMessages(messages: LlmChatRequest['messages'], ensureJsonInstruction = false): unknown[] {
+function chatMessages(messages: LlmChatRequest['messages'], ensureJsonInstruction = false, model = ''): unknown[] {
+  const glm = glmForcedThinkingModel(model)
   const mapped = messages.map((message) => {
     if (message.role === 'tool') {
       if (!message.toolCallId) throw new Error('tool messages require toolCallId')
       return {
         role: 'tool',
-        content: message.content,
+        // GLM rejects empty tool content as an illegal messages payload.
+        content: message.content || (glm ? '{}' : message.content),
         tool_call_id: message.toolCallId,
+      }
+    }
+    const toolCalls = message.toolCalls?.length ? {
+      tool_calls: message.toolCalls.map((call) => ({
+        id: call.id,
+        type: 'function' as const,
+        function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+      })),
+    } : {}
+    if (glm) {
+      // GLM-5.3 treats `content: null` and empty assistant+tool_calls as 1214.
+      // The name field is also outside the documented message schema.
+      return {
+        role: message.role,
+        ...(message.toolCalls?.length && !message.content ? {} : { content: message.content || '' }),
+        ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+        ...toolCalls,
       }
     }
     return {
       role: message.role,
       content: message.content || null,
       ...(message.name ? { name: message.name } : {}),
-      ...(message.toolCalls?.length ? {
-        tool_calls: message.toolCalls.map((call) => ({
-          id: call.id,
-          type: 'function',
-          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
-        })),
-      } : {}),
+      ...toolCalls,
     }
   })
+  if (glm && !mapped.some((message) => (message as { role?: unknown }).role === 'user')) {
+    const systemIndex = mapped.findIndex((message) => (message as { role?: unknown }).role === 'system')
+    mapped.splice(systemIndex + 1, 0, { role: 'user', content: 'Continue the current task from the visible tool results.' })
+  }
   if (!ensureJsonInstruction) return mapped
   const instruction = 'Return exactly one valid JSON object when a structured response is requested.'
   const systemIndex = mapped.findIndex((message) => (message as { role?: unknown }).role === 'system')
@@ -1236,7 +1272,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       },
       {
         model,
-        messages: chatMessages(request.messages, request.responseFormat === 'json'),
+        messages: chatMessages(request.messages, request.responseFormat === 'json', model),
         tools: chatTools(model, request.tools),
         temperature: request.temperature,
         ...chatModelCompatibilityParameters(model, request),
@@ -1280,6 +1316,8 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       finishReason: choice?.finish_reason,
       usage,
       raw: payload,
+      ...(typeof choice?.message?.reasoning_content === 'string' && choice.message.reasoning_content
+        ? { reasoningContent: choice.message.reasoning_content } : {}),
     }
   }
 
@@ -1291,6 +1329,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     type AttemptState = {
       responseModel: string
       text: string
+      reasoningContent: string
       finishReason?: string
       usage?: LlmUsage
       raw?: unknown
@@ -1301,6 +1340,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     const newAttemptState = (): AttemptState => ({
       responseModel: model,
       text: '',
+      reasoningContent: '',
       receivedPayload: false,
       completed: false,
       calls: new Map(),
@@ -1311,7 +1351,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       requestHeaders(this.config),
       {
         model,
-        messages: chatMessages(request.messages, request.responseFormat === 'json'),
+        messages: chatMessages(request.messages, request.responseFormat === 'json', model),
         tools: chatTools(model, request.tools),
         temperature: request.temperature,
         ...chatModelCompatibilityParameters(model, request),
@@ -1343,6 +1383,11 @@ export class OpenAiCompatibleProvider implements LlmProvider {
           const delta = choice?.delta?.content
           if (typeof delta === 'string' && delta) {
             state.text += delta
+          }
+          const reasoningDelta = choice?.delta?.reasoning_content ?? choice?.message?.reasoning_content
+          if (typeof reasoningDelta === 'string' && reasoningDelta) {
+            if (choice?.delta?.reasoning_content) state.reasoningContent += reasoningDelta
+            else if (!state.reasoningContent) state.reasoningContent = reasoningDelta
           }
           for (const part of choice?.delta?.tool_calls ?? []) {
             const index = part.index ?? 0
@@ -1388,6 +1433,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
       finishReason: state.finishReason,
       usage: state.usage,
       raw: state.raw,
+      ...(state.reasoningContent ? { reasoningContent: state.reasoningContent } : {}),
     }
   }
 

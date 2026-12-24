@@ -46,7 +46,7 @@ export type ResearchGoalView = {
 export type ResearchApplicationView = {
   goal: ResearchGoalView | null
   application: { versionId: string; versionNumber?: number; name: string; rules: string[]; pages: Array<{ pageId: string; title: string; sections: string[] }>; goalRevision?: number } | null
-  latest: { status?: string; summary?: string; pageUrl?: string; pageFileUrl?: string; missing?: string[]; versionId?: string; ticker?: string } | null
+  latest: { runId?: string; status?: string; summary?: string; pageUrl?: string; pageFileUrl?: string; missing?: string[]; versionId?: string; ticker?: string; completedAt?: string } | null
   pageUrl?: string
   pageFileUrl?: string
   serving?: boolean
