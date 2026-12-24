@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { workbenchMenus, type WorkbenchApplication, type WorkbenchApplicationBlock, type WorkbenchProject, type WorkbenchThreadEntry } from "@/app/workbench-data";
 import type { ApplicationInstanceView, ApplicationReceiptView, ApplicationRuntimeStatus, BrowserSessionEvent, BrowserSessionState, MarketResearchHostResult, ProductCapabilityStatus, RegisteredProject, ResearchApplicationView, SessionDirectorySnapshot } from "@/app/workbench-bridge";
-import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
+import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, sessionViewAfterRun, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
 
 import { activityRows, activityStatus, activityTime, type ActivityRow } from "./runtime-activity";
 import { RuntimeActivityRows } from "./runtime-activity-view";
@@ -199,7 +199,7 @@ function persistedSessions(items: PersistedSessionView[]): WorkbenchProject["ses
     title: item.name?.trim() || "新会话",
     subtitle: `手动会话 · ${item.requestCount ?? 0} 次请求`,
     status: "waiting" as const,
-    lastRun: sessionLastRun(item.updatedAt ?? item.createdAt),
+    lastRun: (item.requestCount ?? 0) > 0 ? (item.updatedAt || item.createdAt ? sessionLastRun(item.updatedAt ?? item.createdAt) : "已运行") : "尚未运行",
     next: "等待你的指示",
   }))
 }
@@ -267,7 +267,7 @@ function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, resear
     id: `${project.id}:application`,
     projectId: project.id,
     name: hasResearch ? `${research?.ticker ?? "个股"} 行情看板` : hasRuntimeApplication ? runtimeApplicationName : "项目应用",
-    version: research?.application?.versionId ? `${research.application.versionId} · ${research.status === "succeeded" ? "已发布" : research.status}` : runtimeVersion,
+    version: researchLoop?.application?.versionId ? `${researchLoop.application.versionId} · 已写出` : research?.application?.versionId ? `${research.application.versionId} · ${research.status === "succeeded" ? "已发布" : research.status}` : runtimeVersion,
     status: appStatus,
     address: research?.application?.address ?? runtimeAddress,
     blocks: [
@@ -282,7 +282,9 @@ function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, resear
         ? `${research.application.versionId} · ${runtimeRunning ? "托管实例运行中" : "托管实例已停止；已发布内容仍可打开"}`
         : hasRuntimeApplication
           ? `${runtime?.manifest.versionId ?? "当前版本"} · ${runtimeRunning ? "托管实例运行中" : "已登记，尚未启动"}`
-          : "空白应用已准备 · 尚未启动" },
+          : researchLoop?.application?.versionId
+            ? `${researchLoop.application.versionId} · 研究页已写出`
+            : "空白应用已准备 · 尚未启动" },
     ],
   };
 }
@@ -382,6 +384,7 @@ export default function WorkbenchPage() {
   const [browserSessionError, setBrowserSessionError] = useState<string | null>(null);
   const [applicationLayout, setApplicationLayoutState] = useState<'side' | 'full'>('side');
   const [marketResearchBusy, setMarketResearchBusy] = useState(false);
+  const submittingResearchGoal = useRef(false);
   const applicationRestoreGeneration = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -544,7 +547,7 @@ export default function WorkbenchPage() {
   const applicationInstance = applicationRuntime?.instances.find((item) => ["running", "health_checking", "starting", "degraded"].includes(item.status)) ?? applicationRuntime?.instances.at(-1);
   const applicationInstanceLive = Boolean(applicationInstance && ["running", "health_checking", "starting", "degraded"].includes(applicationInstance.status));
   const applicationPublished = Boolean(marketResearch?.application?.address || applicationRuntime?.manifest);
-  const applicationPublishLabel = marketResearch?.application?.address ? "已发布" : applicationRuntime?.manifest ? "已登记" : "未发布";
+  const applicationPublishLabel = researchApplication?.application?.versionId || marketResearch?.application?.address ? "已发布" : applicationRuntime?.manifest ? "已登记" : "未发布";
   const applicationViewLabel = browserViewInstanceId ? (applicationLayout === "full" ? "已展开" : "侧栏") : "未打开";
   const applicationLayoutAvailable = applicationPublished;
   const applicationStatusLabel = capabilityStatus
@@ -608,6 +611,7 @@ export default function WorkbenchPage() {
       return { ...current, selectedSessionId: connection.sessionId, sessions };
     });
     void restoreProjectApplication(opaqueDirectoryRef);
+    void refreshResearchApplication(opaqueDirectoryRef);
     return connection;
   }
 
@@ -834,18 +838,25 @@ export default function WorkbenchPage() {
     }).catch(() => {
       // A missing result is a normal state for projects that have not run research.
     });
-    void bridge.loadResearchApplication({ opaqueDirectoryRef }).then((result) => {
-      if (disposed || !result) return;
-      setResearchApplication(result);
-      if (result.goal?.statement) setResearchGoalText((current) => current.trim() ? current : result.goal?.statement ?? "");
-    }).catch(() => {
-      // The application page is absent until the agent shapes it.
-    });
+    void refreshResearchApplication(opaqueDirectoryRef, () => disposed);
     return () => { disposed = true; };
   }, [opaqueDirectoryRef]);
 
   function rememberMarketResearch(result: MarketResearchHostResult) {
     setMarketResearch(result);
+  }
+
+  async function refreshResearchApplication(directoryRef: string, disposed?: () => boolean) {
+    const bridge = window.capybaraDesktop;
+    if (!bridge) return;
+    try {
+      const result = await bridge.loadResearchApplication({ opaqueDirectoryRef: directoryRef });
+      if (!result || disposed?.() || currentOpaqueDirectoryRef.current !== directoryRef) return;
+      setResearchApplication(result);
+      if (result.goal?.statement) setResearchGoalText((current) => current.trim() ? current : result.goal?.statement ?? "");
+    } catch {
+      // The application page is absent until the agent shapes it.
+    }
   }
 
   async function restoreRuntimeBrowserContext(bridge: NonNullable<typeof window.capybaraDesktop>, contexts: Array<{ browserInstanceId?: string; url?: string; allowedOrigins?: string[] }> | undefined) {
@@ -884,7 +895,22 @@ export default function WorkbenchPage() {
           if (session?.id) { observedSession.current = session.id; observedRuntime.current = senderRuntimeId; setRuntimeSessionId(session.id); setRuntimeError(null); }
           return;
         }
-        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) return;
+        if (event.type === "run.state.changed" && event.sessionId) {
+          const status = (event.payload as { status?: string }).status;
+          if (status === "failed" || status === "completed" || status === "paused" || status === "cancelled") {
+            const settled = sessionViewAfterRun(status);
+            setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, ...settled } : item) } : current);
+          }
+        }
+        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) {
+          if (researchApplicationRefreshFromOtherSession(event, observedSession.current)) {
+            const activeDirectoryRef = currentOpaqueDirectoryRef.current;
+            if (activeDirectoryRef) void refreshResearchApplication(activeDirectoryRef).then(() => {
+              if (browserViewInstanceId) void openDashboard();
+            });
+          }
+          return;
+        }
         if (event.type === "runtime.context.documents.updated") {
           if (observedRuntime.current !== senderRuntimeId) return;
           const { contextDocumentView, projectContextDocumentView } = event.payload as EventPayloadMap["runtime.context.documents.updated"];
@@ -910,7 +936,7 @@ export default function WorkbenchPage() {
           const title = messages.find((message) => message.role === "user")?.body.split(/\r?\n/)[0].slice(0, 32);
           const savedMessages = (event.payload as { conversation?: { messages?: Array<{ createdAt?: string; completedAt?: string }> } }).conversation?.messages || [];
           const lastMessage = savedMessages.at(-1);
-          setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, ...(title ? { title } : {}), ...(count ? { lastRun: sessionLastRun(lastMessage?.completedAt || lastMessage?.createdAt) } : {}), subtitle: `手动会话 · ${count} 次请求`, status: snapshot.status?.loopStatus === "running" ? "working" : "waiting" } : item) } : current);
+          setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, ...(title ? { title } : {}), ...(count ? { lastRun: (() => { const stamped = sessionLastRun(lastMessage?.completedAt || lastMessage?.createdAt); return stamped === "尚未运行" ? "已运行" : stamped; })() } : {}), subtitle: `手动会话 · ${count} 次请求`, status: snapshot.status?.loopStatus === "running" ? "working" : item.status === "complete" ? "complete" : "waiting" } : item) } : current);
           setRuntimeHydrated(true);
           return;
         }
@@ -938,10 +964,9 @@ export default function WorkbenchPage() {
           setActivity(current => ({ ...current, branchQuestions: [] }));
           const activeDirectoryRef = currentOpaqueDirectoryRef.current;
           if (activeDirectoryRef) {
-            void bridge.loadResearchApplication({ opaqueDirectoryRef: activeDirectoryRef }).then((result) => {
-              if (!result || currentOpaqueDirectoryRef.current !== activeDirectoryRef) return;
-              setResearchApplication(result);
-            }).catch(() => undefined);
+            void refreshResearchApplication(activeDirectoryRef).then(() => {
+              if (browserViewInstanceId) void openDashboard();
+            });
           }
         }
         if (event.type === "tool.call.completed") {
@@ -949,6 +974,7 @@ export default function WorkbenchPage() {
           if (result) { rememberMarketResearch(result); setActivityOpen(false); setAppOpen(true); setAppTab("plan"); }
           const activeDirectoryRef = currentOpaqueDirectoryRef.current;
           if (activeDirectoryRef) {
+            void refreshResearchApplication(activeDirectoryRef);
             void bridge.projectApi<{ revision?: number; items?: ProjectArtifactView[] }>({ opaqueDirectoryRef: activeDirectoryRef, path: "/api/resources/artifacts" })
               .then((artifacts) => setProjectArtifacts(Array.isArray(artifacts.items) ? artifacts.items : []))
               .catch(() => undefined);
@@ -1463,6 +1489,7 @@ export default function WorkbenchPage() {
         idempotencyKey: `ui:${fromApplication ? "application" : sourceSessionId}:${targetSessionId}:${text}`,
       });
       setSessionMessageResult(result.callbackText);
+      if (fromApplication) void refreshResearchApplication(opaqueDirectoryRef);
       const directory = await bridge.listSessionDirectory({ opaqueDirectoryRef });
       setSessionDirectory(directory);
     } catch (error) {
@@ -1586,6 +1613,7 @@ export default function WorkbenchPage() {
   }
 
   async function submitResearchGoal() {
+    if (submittingResearchGoal.current) return;
     const bridge = window.capybaraDesktop;
     const statement = researchGoalText.trim();
     if (!bridge || !opaqueDirectoryRef) {
@@ -1596,6 +1624,7 @@ export default function WorkbenchPage() {
       setRuntimeError("请用自然语言写下研究目标");
       return;
     }
+    submittingResearchGoal.current = true;
     setMarketResearchBusy(true);
     setRuntimeError(null);
     try {
@@ -1619,10 +1648,12 @@ export default function WorkbenchPage() {
       setExtraMessages((current) => mergeTranscriptMessage(current, { id: `message:${id}`, role: "user", body: instruction, time: "刚刚", status: "queued" }));
       setAppOpen(true);
       setActivityOpen(false);
+      if (opaqueDirectoryRef) void refreshResearchApplication(opaqueDirectoryRef);
       setRuntimeError("研究目标已保存，并已交给 Agent。结果会出现在应用页面，而不是只留在这段聊天里。");
     } catch (error) {
       setRuntimeError(error instanceof Error ? error.message : "研究目标没有交给 Agent");
     } finally {
+      submittingResearchGoal.current = false;
       setMarketResearchBusy(false);
     }
   }

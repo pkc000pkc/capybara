@@ -181,7 +181,7 @@ test('desktop IPC closes a refund review with project memory, local delegation, 
     return value.result
   }
   const llm = { ...fakeLlm(), async chat(request) {
-    const system = request.messages[0].content
+    const system = request.messages.map(message => message.content).join('\n')
     const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null,
       candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
@@ -365,13 +365,13 @@ test('desktop IPC restores a real pending wait, rejects bypass and consumes only
   const events = [], webContents = {}
   const llm = { ...fakeLlm(), async chat(request) {
     calls++
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'wait', userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [],
       waitSpec: { reason: '等待两个独立来源', signalType: 'external', correlationIds: ['A', 'B'], condition: { eventType: 'ready', status: 'ready' }, deadlineRef: null }, completionCheck: null }
     if (calls === 1) originalBinding = binding
     else {
       assert.equal(calls, 2); assert.equal(binding.taskId, originalBinding.taskId); assert.equal(binding.runId, originalBinding.runId)
-      assert.ok(request.messages[0].content.includes('satisfied'))
+      assert.ok(request.messages.map(message => message.content).join('\n').includes('satisfied'))
       Object.assign(envelope, { decision: 'finish', userMessage: '两个来源已就绪并完成核对。', waitSpec: null, completionCheck: { taskId: binding.taskId, requiredActions: [], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '真实等待已结算' } })
     }
     return { provider: 'custom', model: 'test-model', text: JSON.stringify(envelope), raw: {} }
@@ -412,7 +412,7 @@ test('desktop IPC restores an independent planning round and completes the origi
   const task = { id: 'search', title: '检索资源', phase: 'investigation', dependsOn: [], owner: 'parent', capabilityIds: ['search_resources'], completionConditions: ['查询成功'], requiredActions: ['call:ipc-phase-search'], evidenceRefs: [], status: 'pending' }
   const llm = { ...fakeLlm(), async chat(request) {
     calls++
-    const system = request.messages[0].content
+    const system = request.messages.map(message => message.content).join('\n')
     const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
     const execution = JSON.parse(system.match(/"execution":(\{[^{}]+\})/)[1])
     const envelope = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
@@ -477,7 +477,7 @@ test('desktop IPC restores a planned addition and routes duplicate edits to the 
   let calls = 0, actionRef = '', initialAddition
   const llm = { ...fakeLlm(), async chat(request) {
     calls++
-    const system = request.messages[0].content
+    const system = request.messages.map(message => message.content).join('\n')
     const binding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":')))
     const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":')))
     const envelope = { envelopeVersion: 2, binding, decision: 'propose_plan', userMessage: '', actions: [], planProposal: null,
@@ -575,7 +575,7 @@ test('desktop IPC persists a capability refusal and resumes the original task af
   const events = [], webContents = {}
   const options = { runtimeOptions: { stepDelayMs: 0, streamDelayMs: 0, contextOrganization: { minGroups: 100 }, llm: { ...fakeLlm(), async chat(request) {
     calls++
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     originalTask ??= binding.taskId
     assert.equal(binding.taskId, originalTask)
     if (calls === 1) return { provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{ id: 'revoked-probe', name: 'read_probe', arguments: {} }] }
@@ -648,7 +648,7 @@ test('desktop IPC runs a real MCP server and reconnects its capabilities to the 
   let calls = 0, sequence = 0, originalTask
   const options = { runtimeOptions: { stepDelayMs: 0, streamDelayMs: 0, contextOrganization: { minGroups: 100 }, llm: { ...fakeLlm(), async chat(request) {
     calls++
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     originalTask ??= binding.taskId; assert.equal(binding.taskId, originalTask)
     if (calls === 1 || calls === 2) return { provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{
       id: calls === 1 ? 'ipc-load-mcp' : 'ipc-real-mcp', name: calls === 1 ? 'load_resources' : toolName,
@@ -1034,7 +1034,7 @@ test('desktop IPC observes an async child while independent work continues and c
   }
   const llm = { ...fakeLlm(), async chat(request) {
     calls++
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
     if (calls === 1) return tool('delegate_task', 'ipc-async-delegate', { goal: '核对双方来源', prompt: '只读保留 A 与 B 的不同主张。' })
     if (calls === 2) { const handle = source(request, 'delegate_task'); childId = handle.childId; waitRef = handle.waitRef; return tool('search_resources', 'ipc-independent', { query: 'files' }) }
@@ -1081,10 +1081,10 @@ test('desktop IPC invokes readonly Reflection and restores its source and receip
   let mainCalls = 0, auxiliaryCalls = 0, connection, host
   const llm = { ...fakeLlm(), async chat(request) {
     if (++mainCalls === 1) return { provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{ id: 'ipc-missing-source', name: 'read_runtime_artifact', arguments: { artifact_id: 'missing-original' } }] }
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'reflect', userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
     if (mainCalls === 3) {
-      assert.match(request.messages[0].content, /原件尚不存在/)
+      assert.match(request.messages.map(message => message.content).join('\n'), /原件尚不存在/)
       assert.equal(request.messages.filter(message => message.role === 'user').length, 1)
       Object.assign(envelope, { decision: 'finish', userMessage: '已确认读取缺失，不编造原件。', completionCheck: { taskId: binding.taskId, requiredActions: [], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '完成失败诊断，未声称成功读取。' } })
     }
@@ -1253,7 +1253,7 @@ for (const kind of ['human', 'evidence']) test(`desktop IPC restores a pending $
     completionConditions: ['读取正确目录'], requiredActions: ['call:branch-ipc-read'], evidenceRefs: [], status: 'pending' }
   const llm = { ...fakeLlm(), async chat(request) {
     calls++
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null,
       candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
     if (calls === 1 || calls === 4) Object.assign(envelope, { decision: 'propose_plan', planProposal: {
@@ -1321,7 +1321,7 @@ test('desktop IPC preserves a plan assignment, its local child authority, and th
     requiredActions: ['call:ipc-assigned-review'], evidenceRefs: [], status: 'pending' }
   let parentCalls = 0, childCalls = 0, childId
   const llm = { ...fakeLlm(), async chat(request) {
-    const system = request.messages[0].content
+    const system = request.messages.map(message => message.content).join('\n')
     const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
     const envelope = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null,
       candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
@@ -1412,7 +1412,7 @@ test('desktop IPC restores a failed child review and its parent takeover', async
     requiredActions: ['call:ipc-takeover-review'], evidenceRefs: [], status: 'pending' }
   let calls = 0, childId, takeoverId
   const llm = { ...fakeLlm(), async chat(request) {
-    const system = request.messages[0].content
+    const system = request.messages.map(message => message.content).join('\n')
     if (system.includes('# Capybara Context Organizer Prompt')) {
       const { organizationVersion, snapshotId, mode } = JSON.parse(request.messages[1].content)
       return { provider: 'custom', model: 'test-model', raw: {}, text: JSON.stringify({ organizationVersion, snapshotId, mode,
@@ -1518,7 +1518,7 @@ for (const scenario of ['direct', 'workflow', 'wait']) test(`desktop IPC restore
   const llm = { ...fakeLlm(), async chat(request) {
     const tool = (id, name, args) => ({ provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{ id, name, arguments: args }] })
     const result = id => JSON.parse(request.messages.find(message => message.toolCallId === id).content)
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const control = fields => ({ provider: 'custom', model: 'test-model', raw: {}, text: JSON.stringify({ envelopeVersion: 2, binding,
       userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null, ...fields }) })
     if (++round === 1) return tool('ipc-load-mcp-verification', 'load_resources', { ids: config.tool_permissions })
@@ -1536,7 +1536,7 @@ for (const scenario of ['direct', 'workflow', 'wait']) test(`desktop IPC restore
       workflowId = original.workflowId
       operationId = workflow ? original.recovery.operationId : original.runtime_receipt.source.operationId
       assert.ok(operationId)
-      assert.match(request.messages[0].content, /"verificationCapabilityId":"mcp:records:verify"/)
+      assert.match(request.messages.map(message => message.content).join('\n'), /"verificationCapabilityId":"mcp:records:verify"/)
       return waiting ? tool('ipc-mcp-deadline', 'create_wait_deadline', { timeout_ms: 30000 })
         : tool('ipc-mcp-verify', 'verify_mcp_side_effect', { operation_id: operationId })
     }
@@ -1544,7 +1544,7 @@ for (const scenario of ['direct', 'workflow', 'wait']) test(`desktop IPC restore
       condition: { eventType: 'mcp.operation.settled' }, deadlineRef: result('ipc-mcp-deadline').result.deadlineRef } })
     if (waiting) {
       assert.equal(round, 5)
-      assert.match(request.messages[0].content, /"status":"satisfied"/)
+      assert.match(request.messages.map(message => message.content).join('\n'), /"status":"satisfied"/)
       return control({ decision: 'finish', userMessage: '写入已核验。', completionCheck: { taskId: binding.taskId, requiredActions: ['call:ipc-mcp-write'],
         requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '等待收到原写入结算回执' } })
     }
@@ -1636,7 +1636,7 @@ for (const mode of ['read', 'write', 'workflow']) test(`desktop IPC restores an 
   let workflowId
   let receiptId
   const llm = { ...fakeLlm(), async chat(request) {
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const tool = (id, name, args) => ({ provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{ id, name, arguments: args }] })
     const control = fields => ({ provider: 'custom', model: 'test-model', raw: {}, text: JSON.stringify({ envelopeVersion: 2, binding,
       userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null, ...fields }) })
@@ -1749,7 +1749,7 @@ test('desktop IPC keeps an MCP URL private and resumes the original Workflow onl
   const latest = () => events.findLast(event => event.type === 'runtime.mcp.updated' && event.payload.inputRequests?.length).payload.inputRequests[0]
   const llm = { ...fakeLlm(), async chat(request) {
     assert.doesNotMatch(JSON.stringify(request), /private-fixture-target|private-url-state|local-form-value/)
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     const tool = (id, name, args) => ({ provider: 'custom', model: 'test-model', text: '', raw: {}, toolCalls: [{ id, name, arguments: args }] })
     const control = fields => ({ provider: 'custom', model: 'test-model', raw: {}, text: JSON.stringify({ envelopeVersion: 2, binding, userMessage: '',
       actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null, ...fields }) })
@@ -1763,7 +1763,7 @@ test('desktop IPC keeps an MCP URL private and resumes the original Workflow onl
     ] })
     if (round === 3) workflowId = observed('url-workflow').workflowId
     if ([3, 5].includes(round)) {
-      assert.match(request.messages[0].content, /"hasUrlInput":true/)
+      assert.match(request.messages.map(message => message.content).join('\n'), /"hasUrlInput":true/)
       assert.equal(latest().workflow.id, workflowId)
       return control({ decision: 'wait', waitSpec: { reason: '等待用户操作', signalType: 'runtime', correlationIds: [latest().id],
         condition: { eventType: 'mcp.input.responded' }, deadlineRef: null } })
@@ -1894,7 +1894,7 @@ test('desktop IPC recalls project memory, edits the session document tree and re
     if (calls === 2) {
       const observed = JSON.parse(request.messages.find((message) => message.role === 'tool' && message.name === 'recall_context').content)
       assert.match(observed.result.hits[0].body, /审计记录/)
-      const system = request.messages[0].content
+      const system = request.messages.map(message => message.content).join('\n')
       const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
       const context = JSON.parse(system.match(/<!-- capybara:context-binding data=(\{"scope":"session",[^\n]+?\}) -->/)[1])
       const hit = observed.result.hits[0]
@@ -1905,7 +1905,7 @@ test('desktop IPC recalls project memory, edits the session document tree and re
     const session = request.messages[0].content.slice(request.messages[0].content.indexOf('# Session Context'))
     const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)[1])
     const { nodes } = readContextTree(session)
-    const binding = JSON.parse(request.messages[0].content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)[0])
+    const binding = JSON.parse([...request.messages.map(message => message.content).join("\n").matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)[0])
     if (calls <= 7) {
       const candidates = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)].map(match => JSON.parse(match[1]))
       const user = candidates.find((candidate) => candidate.source.actor === 'user')

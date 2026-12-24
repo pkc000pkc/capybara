@@ -450,12 +450,14 @@ test('partial file views survive reopening and restore the complete group when a
     assert.deepEqual(payload(initial, 'first.txt').result.lineDisposition, { published: 1, archived: 1, mixed: 0, visible: 1 })
     assert.deepEqual(payload(initial, 'second.txt').result.lineDisposition, { published: 0, archived: 1, mixed: 0, visible: 1 })
     assert.deepEqual(payload(initial, 'old.txt').result.lineDisposition, { published: 0, archived: 2, mixed: 0, visible: 0 })
-    assert.ok(initial.messages[0]!.content.includes(first) && initial.messages[0]!.content.includes(second))
-    assert.match(initial.messages[0]!.content, /`unresolved_lines`/)
+    const initialText = initial.messages.map(message => message.content).join('\n')
+    assert.ok(initialText.includes(first) && initialText.includes(second))
+    assert.match(initialText, /`unresolved_lines`/)
     const evidenceRefs = (request: LlmChatRequest) => {
-      const content = request.messages[0]!.content
-      const project = content.indexOf('# Project Context'), session = content.indexOf('# Session Context')
-      return [content.slice(project, session), content.slice(session)].flatMap(section =>
+      const content = request.messages.map(message => message.content).join('\n')
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update' && message.content.includes('# Project Context'))?.content ?? content
+      const project = contextView.indexOf('# Project Context'), session = contextView.indexOf('# Session Context')
+      return [contextView.slice(project, session), contextView.slice(session)].flatMap(section =>
         section.includes('<!-- capybara:entry-ref') ? readContextEntries(section).flatMap((entry: { evidence: Array<{ referenceId?: string; file?: string; line?: number }> }) => entry.evidence) : [])
     }
     const expectedLocations = originals.slice(0, 2).map(original => ({ referenceId: original.sourceArtifactId, file: original.message.toolCallId, line: 1 }))
@@ -474,7 +476,7 @@ test('partial file views survive reopening and restore the complete group when a
       assert.equal(payload(request, 'old.txt').result.projection, 'unresolved_lines')
       assert.deepEqual(locations(request), expectedLocations)
       if (!request.tools?.some(tool => tool.name === 'read_runtime_artifact')) {
-        const binding = JSON.parse(request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+        const binding = JSON.parse([...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
         const envelope: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'continue',
           reasoningNextStep: '需要补读归档原文件的逐字行。', userMessage: '', actions: [], planProposal: null,
           candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
@@ -551,7 +553,9 @@ test('partial file views survive reopening and restore the complete group when a
     try {
       await chat(invalidated, sessionId, 3)
       const final = requests.at(-1)!
-      assert.doesNotMatch(final.messages[0]!.content, /`unresolved_lines`/)
+      const latestPrefix = [...final.messages].reverse().find(message => message.name === 'context_cache_update' && !message.content.includes('# Project Context'))?.content
+        ?? final.messages[0]!.content
+      assert.doesNotMatch(latestPrefix, /`unresolved_lines`/)
       for (const [id, lines] of Object.entries(files)) {
         const restored = payload(final, id)
         assert.equal(restored.result.projection, undefined)
@@ -586,7 +590,7 @@ test('partial file views survive reopening and restore the complete group when a
     const projectReader: RuntimeLlm = { getConfig: config, async chat(request) {
       assert.equal(request.messages.some(message => message.name === 'read_file'), false)
       assert.deepEqual(locations(request), [expectedLocations[0]])
-      const binding = JSON.parse(request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+      const binding = JSON.parse([...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
       const repairMessage = request.messages.at(-1)?.content ?? ''
       const repairing = quoteOutputError && repairMessage.includes(quoteOutputError)
       if (quoteOutputError && repairing) {
@@ -675,7 +679,7 @@ test('main requests use one copy of real file results and reopening can page the
       { id: 'real-read', name: 'read_file', arguments: { file_name: 'handoff.txt', include_line_numbers: false } },
       { id: 'failed-read', name: 'read_file', arguments: { file_name: 'missing-file.txt' } },
     ] }
-    const binding = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"sessionId":'))!)
+    const binding = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"sessionId":')).at(-1)!)
     const read = JSON.parse(request.messages.find(message => message.toolCallId === 'real-read')!.content)
     const output: ControlEnvelopeV2 = {
       envelopeVersion: 2, binding, decision: 'finish', userMessage: '{"file":"handoff.txt","line":2,"quote":null}',
@@ -704,13 +708,13 @@ test('main requests use one copy of real file results and reopening can page the
     assert.equal(JSON.parse(stored.rawContent!).result.content, text)
     assert.equal(actual.find(message => message.toolCallId === 'failed-read')!.content, failed.message.content)
     const candidate = state.contextDocument!.candidates.find(item => item.rawArtifactId === stored.sourceArtifactId)!
-    const reference = [...actual[0]!.content.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
+    const reference = [...actual.map((message) => message.content).join('\n').matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
       .map(match => JSON.parse(match[1]!))
       .find(item => item.id === candidate.id)
     assert.equal(reference?.body, 'tool_result')
     assert.equal(reference?.rawArtifactId, wire.runtime_receipt.resultArtifactId)
     assert.ok(!actual[0]!.content.includes(candidate.normalizedContent))
-    assert.ok(actual[0]!.content.includes('文件正文在 `result.lines`'))
+    assert.ok(actual.map(message => message.content).join('\n').includes('文件正文在 `result.lines`'))
     assert.equal(state.contextHistory!.coverage.coveredThrough, 0)
     loop.close()
     let calls = 0
@@ -807,7 +811,7 @@ test('file result duplication alone does not trigger an organizer call below the
     const history = new ContextHistory(loop.exportState().contextHistory)
     const measure = (messages: LlmMessage[]) => Math.ceil(JSON.stringify({ messages, tools: [] }).length / 4)
     const rawTokens = measure(history.project())
-    const projectedTokens = measure(requests[2]!.messages.slice(1))
+    const projectedTokens = measure(requests[2]!.messages.slice(1).filter((message) => message.name !== 'context_cache_update' && message.name !== 'runtime_state'))
     assert.ok(rawTokens > pressureThreshold, `raw history estimate ${rawTokens} must exceed the pressure threshold`)
     assert.ok(projectedTokens < pressureThreshold, `projected history estimate ${projectedTokens} must fit below the pressure threshold`)
     assert.equal(organizerRequests, 0)

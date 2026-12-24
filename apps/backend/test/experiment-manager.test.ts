@@ -53,7 +53,7 @@ function experimentLlm(requests: LlmChatRequest[]): RuntimeLlm {
   return {
     async chat(request) {
       requests.push(structuredClone({ ...request, signal: undefined }))
-      if (request.messages.length === 1 && request.messages[0]?.content.includes('SCORER_REQUEST')) {
+      if (request.messages.length === 1 && request.messages.map(message => message.content).join('\n').includes('SCORER_REQUEST')) {
         return response(JSON.stringify({
           score: 0.9,
           passed: true,
@@ -112,8 +112,8 @@ test('read-only evaluation rejects actor variable mutation and persists the atte
   const llm = experimentLlm([])
   let sawRaisedBudget = false
   llm.chat = async request => {
-    if ((request.messages[0]?.content ?? '').includes('"remainingTokens":3000000')) sawRaisedBudget = true
-    if (request.messages[0]?.content.includes('SCORER_REQUEST')) return response('{"score":1,"passed":true,"rationale":"Mutation was blocked."}')
+    if ((request.messages.map(message => message.content).join('\n') ?? '').includes('"remainingTokens":3000000')) sawRaisedBudget = true
+    if (request.messages.map(message => message.content).join('\n').includes('SCORER_REQUEST')) return response('{"score":1,"passed":true,"rationale":"Mutation was blocked."}')
     if (request.messages.some(message => message.toolCallId === 'asset-write')) {
       assert.match(JSON.stringify(request.messages), /Read-only evaluation blocked asset mutation/)
       return response('{"status":"completed","content":"blocked"}')
@@ -481,7 +481,7 @@ test('experiment case timeout remains active through LLM scoring retries', async
   let scoringAborted = false
   const llm: RuntimeLlm = {
     async chat(request) {
-      if (request.messages.length === 1 && request.messages[0]?.content.includes('SCORER_REQUEST')) {
+      if (request.messages.length === 1 && request.messages.map(message => message.content).join('\n').includes('SCORER_REQUEST')) {
         return new Promise<LlmChatResponse>((_resolve, reject) => {
           const abort = () => {
             scoringAborted = true

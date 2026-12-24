@@ -30,7 +30,7 @@ function toolCall(name: string, id: string, args: Record<string, unknown>): LlmC
 }
 
 function binding(request: LlmChatRequest): Record<string, unknown> {
-  const line = request.messages[0]?.content.split('\n').find(value => value.startsWith('{"sessionId":'))
+  const line = request.messages.map(message => message.content).join('\n').split('\n').filter(value => value.startsWith('{"sessionId":')).at(-1)
   assert.ok(line)
   return JSON.parse(line) as Record<string, unknown>
 }

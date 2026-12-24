@@ -15,7 +15,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimePlanTask, RuntimeRequestB
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match); return JSON.parse(match[0])
 }
 function response(request: LlmChatRequest, fields: Partial<ControlEnvelopeV2>): LlmChatResponse {
@@ -257,7 +257,7 @@ test('child review receipts belong to the delegated node across the wait barrier
         const receipt = JSON.parse(consumed.content).runtime_receipt
         assert.equal(receipt.activePlanTaskIds, undefined)
         assert.deepEqual(receipt.completionPlanTaskIds, ['delegated'])
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         const reviewActions = state.recentPlanActions.filter((action: { toolName: string }) => ['read_child_result', 'consume_child_result'].includes(action.toolName))
         assert.deepEqual(reviewActions.map((action: { taskIds: string[] }) => action.taskIds), [['delegated'], ['delegated']])
         return response(request, { decision: 'complete_plan_nodes', planProgress: { basePlanRevision: 1,
@@ -335,7 +335,7 @@ test('a durable child assignment restores its accepted plan from a stale parent 
     }
     if (calls === 2) return call('delegate_task', 'durable-assignment', { plan_task_id: 'job', goal: '查资料', prompt: '读取实际资料' })
     assert.equal(calls, 3)
-    assert.match(request.messages[0]!.content, /"phase":"delegation(?:_wait|_review)?"/)
+    assert.match(request.messages.map(message => message.content).join('\n'), /"phase":"delegation(?:_wait|_review)?"/)
     return ask(request)
   }, { planningRequired: true, childAgentHost: async () => ({ ok: true, output: '保留的子结果' }) })
   try {
@@ -362,7 +362,7 @@ test('parent takeover preserves failed child evidence and redelivers its own dur
   ]
   let calls = 0, childId = '', stale!: RuntimeLoopState
   const f = fixture(request => {
-    if (request.messages[0]?.content.includes('# Capybara Context Organizer Prompt')) {
+    if (request.messages.map(message => message.content).join('\n').includes('# Capybara Context Organizer Prompt')) {
       const input = JSON.parse(request.messages[1]!.content)
       return { provider: 'custom', model: 'child-test', raw: {}, text: JSON.stringify({
         organizationVersion: 1, mode: input.mode, snapshotId: input.snapshotId, observations: [], diffProposals: [], archiveProposals: [],
@@ -396,7 +396,7 @@ test('parent takeover preserves failed child evidence and redelivers its own dur
         tasks: [{ ...tasks[0]!, status: 'completed' }, { ...tasks[1]!, requiredActions: [] }] } })
     }
     if (calls === 7 || calls === 8) {
-      assert.match(request.messages[0]!.content, /"parentTakeover":\{"planTaskId":"source"/)
+      assert.match(request.messages.map(message => message.content).join('\n'), /"parentTakeover":\{"planTaskId":"source"/)
       assert.ok(!request.tools?.some(tool => tool.name === 'delegate_task'))
       if (calls === 7) {
         assert.match(request.messages.at(-1)!.content, /RUNTIME_PLAN_COMPLETION_UNVERIFIED.*source.*takeoverId/)
@@ -411,8 +411,9 @@ test('parent takeover preserves failed child evidence and redelivers its own dur
       return plan(1)
     }
     if (calls === 10) {
-      assert.match(request.messages[0]!.content, /"activeTaskIds":\["dependent"\]/)
-      assert.doesNotMatch(request.messages[0]!.content, /"parentTakeover":/)
+      const runtime = [...request.messages].reverse().find(message => message.name === 'runtime_state')?.content ?? ''
+      assert.match(runtime, /"activeTaskIds":\["dependent"\]/)
+      assert.doesNotMatch(runtime, /"parentTakeover":/)
       return call('search_resources', 'takeover-dependent', { query: 'files', limit: 1 })
     }
     if (calls === 11) { tasks[1]!.status = 'completed'; return plan(2) }
@@ -465,7 +466,7 @@ test('Parent Merge uses the real child result and produces a candidate-only sess
       chat: async request => {
         assistantCalls++
         assert.equal(request.tools, undefined)
-        const input = request.messages[0]!.content.split('\n')
+        const input = request.messages.map(message => message.content).join('\n').split('\n')
         const { snapshotId } = JSON.parse(input.find(line => line.startsWith('{"organizationVersion":1,"snapshotId":'))!)
         const { candidateId, evidenceRefs, output, childId } = JSON.parse(input.find(line => line.startsWith('{"childId":'))!)
         assert.match(output, /A 支持处理；来源 B 反对处理/)
@@ -516,11 +517,11 @@ test('a child deadline settles timed_out, wakes the parent and permits only fail
 test('a local child is successful only after its real run completes and has exact readonly grants', async () => {
   let parentCalls = 0, childCalls = 0, childId = ''
   const f = fixture(request => {
-    const child = request.messages[0]!.content.includes('Capybara A2A Child Agent Prompt')
+    const child = request.messages.map(message => message.content).join('\n').includes('Capybara A2A Child Agent Prompt')
     if (child) {
       childCalls++; const names = new Set(request.tools?.map(tool => tool.name))
       for (const name of ['delegate_task', 'write_file', 'run_command', 'run_skill_script', 'consume_child_result']) assert.ok(!names.has(name), name)
-      assert.ok(request.messages[0]!.content.includes('childId'))
+      assert.ok(request.messages.map(message => message.content).join('\n').includes('childId'))
       return finish(request)
     }
     if (++parentCalls === 1) return call('delegate_task', 'local-sync', { goal: '分析来源', prompt: '根据已有项目背景返回只读结论。', mode: 'sync' })
@@ -551,7 +552,7 @@ test('a child prose result and an artifact used as evidence get JSON-only repair
   let childResultArtifactId: string | undefined
   let firstChildRead: { read_receipt_id: string; rawArtifactId: string; result_hash: string } | undefined
   const f = fixture(request => {
-    const system = request.messages[0]!.content
+    const system = request.messages.map(message => message.content).join('\n')
     if (system.includes('Capybara A2A Child Agent Prompt')) {
       childCalls++
       if (childCalls === 1) {
@@ -642,7 +643,7 @@ for (const transport of ['JSON', 'carrier'] as const) test(`a child can request 
     return carrier ? call('submit_capybara_control', `child-control-${calls}`, { envelope: JSON.parse(envelope.text) }) : envelope
   }
   const actor = (request: LlmChatRequest): LlmChatResponse => {
-    const system = request.messages[0]!.content
+    const system = request.messages.map(message => message.content).join('\n')
     if (system.includes('Capybara A2A Child Agent Prompt')) {
       switch (++calls) {
         case 1: return call('search_resources', 'child-original-search', { query: 'read_file', kinds: ['tool'] })
@@ -650,7 +651,8 @@ for (const transport of ['JSON', 'carrier'] as const) test(`a child can request 
           assert.equal(result(request, 'search_resources').results[0].id, 'project-files:read_file')
           assert.deepEqual(request.tools?.map(tool => tool.name), carrier ? ['submit_capybara_control'] : [])
           assert.equal(request.responseFormat, carrier ? 'text' : 'json')
-          assert.match(request.messages.at(carrier ? -2 : -1)!.content, /Catalog checkpoint.*call:child-original-search/)
+          const conversational = request.messages.filter(message => message.name !== 'context_cache_update' && message.name !== 'runtime_state')
+          assert.match(conversational.at(carrier ? -2 : -1)!.content, /Catalog checkpoint.*call:child-original-search/)
           return control(request, { decision: 'continue', reasoningNextStep: '仍需要列目录工具的正式注册 ID。' })
         case 3:
           assert.deepEqual(request.tools?.map(tool => tool.name), ['search_resources'])
@@ -662,7 +664,8 @@ for (const transport of ['JSON', 'carrier'] as const) test(`a child can request 
           assert.equal(calls, 5)
           assert.deepEqual(request.tools?.map(tool => tool.name), carrier ? ['submit_capybara_control'] : [])
           assert.equal(request.responseFormat, carrier ? 'text' : 'json')
-          assert.match(request.messages.at(carrier ? -2 : -1)!.content, /CHILD_CATALOG_SEARCH_REPEATED.*call:child-original-search/)
+          const repeated = request.messages.filter(message => message.name !== 'context_cache_update' && message.name !== 'runtime_state')
+          assert.match(repeated.at(carrier ? -2 : -1)!.content, /CHILD_CATALOG_SEARCH_REPEATED.*call:child-original-search/)
           assert.ok(request.messages.some(item => item.role === 'tool' && item.content.includes('call:child-original-search')))
           return control(request, { decision: 'finish', userMessage: '已核对文件工具的注册 ID。\n两项回执均可查看。', completionCheck: {
             taskId: binding(request).taskId, requiredActions: ['call:child-original-search', 'call:child-different-search'],
@@ -739,7 +742,7 @@ test('cancelled child results retain late observations without becoming successf
 test('a local child question stays waiting and a scoped answer resumes its original run', async () => {
   let parentCalls = 0, childCalls = 0, childId = '', childRunId = '', ref = ''
   const f = fixture(request => {
-    if (request.messages[0]!.content.includes('Capybara A2A Child Agent Prompt')) {
+    if (request.messages.map(message => message.content).join('\n').includes('Capybara A2A Child Agent Prompt')) {
       if (++childCalls === 1) { childRunId = binding(request).runId; return ask(request) }
       assert.equal(binding(request).runId, childRunId)
       assert.ok(request.messages.some(message => message.role === 'user' && message.content === '使用来源 A。'))
@@ -771,7 +774,7 @@ test('closing and reconnecting resumes the same readonly local child with its or
   let childStarted!: () => void
   const started = new Promise<void>(resolve => { childStarted = resolve })
   const f = fixture(request => {
-    if (request.messages[0]!.content.includes('Capybara A2A Child Agent Prompt')) {
+    if (request.messages.map(message => message.content).join('\n').includes('Capybara A2A Child Agent Prompt')) {
       childCalls++
       if (childCalls === 1) { oldRequest = request; originalChildRun = binding(request).runId; childStarted(); return new Promise(resolve => { resolveOld = resolve }) }
       assert.equal(binding(request).runId, originalChildRun); return finish(request)
@@ -802,7 +805,7 @@ test('closing and reconnecting resumes the same readonly local child with its or
 test('local child model budgets stop extra calls without resetting on a new round', async () => {
   let parentCalls = 0, childCalls = 0, childId = ''
   const f = fixture(request => {
-    if (request.messages[0]!.content.includes('Capybara A2A Child Agent Prompt')) { childCalls++; return call('search_resources', 'child-read', { query: 'files' }) }
+    if (request.messages.map(message => message.content).join('\n').includes('Capybara A2A Child Agent Prompt')) { childCalls++; return call('search_resources', 'child-read', { query: 'files' }) }
     if (++parentCalls === 1) return call('delegate_task', 'limited-child', { goal: '有界分析', prompt: '只读检索一次。', mode: 'sync', max_model_rounds: 1 })
     if (parentCalls === 2) { const handle = result(request, 'delegate_task'); childId = handle.childId; assert.equal(handle.status, 'failed'); return call('read_child_result', 'read-budget-failure', { child_id: childId }) }
     if (parentCalls === 3) return review(request, 'reject')
@@ -824,7 +827,7 @@ test('model activity projection retains every active or unknown process and keep
   const loop: RuntimeLoop = new RuntimeLoop({ projectDir: f.root, sessionId: 'child-parent', initialState: state, contextOrganization: { minGroups: 100 }, streamDelayMs: 0, stepDelayMs: 0,
     llm: { getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'child-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }), chat: async request => {
       calls++
-      const system = request.messages[0]!.content
+      const system = request.messages.map(message => message.content).join('\n')
       assert.ok(system.includes('important-running')); assert.ok(system.includes('important-unknown'))
       assert.ok(!system.includes('settled-old-0')); assert.ok(system.includes('settled-old-7'))
       assert.equal(loop.exportState().snapshot.processes!.items.length, 10)

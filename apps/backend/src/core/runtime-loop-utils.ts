@@ -318,6 +318,7 @@ export function parseModelOutput(text: string): ModelOutput {
   } catch {
     throw new Error('LLM response must be a JSON object containing status and content')
   }
+  if (isObject(value)) value = coercePartialControlEnvelopeV2(value)
   if (isObject(value) && value.envelopeVersion === 2) {
     const source = parseControlEnvelopeV2(value)
     const envelope = adaptControlEnvelopeV2(source)
@@ -337,6 +338,47 @@ export function parseModelOutput(text: string): ModelOutput {
   const envelopeValue = isObject(value.envelope) ? value.envelope : value.envelopeVersion !== undefined ? value : undefined
   const envelope = envelopeValue === undefined ? undefined : parseRuntimeEnvelope(envelopeValue)
   return envelope ? { status: value.status, content: value.content, envelope } : { status: value.status, content: value.content }
+}
+
+const CONTROL_DECISIONS = new Set(['continue', 'propose_plan', 'resume_plan', 'complete_plan_nodes', 'tool_call', 'ask_user', 'wait', 'propose_diff', 'reflect', 'finish'])
+
+/** GLM often returns a finish object that starts with binding and omits envelopeVersion or empty arrays. */
+function coercePartialControlEnvelopeV2(value: Record<string, unknown>): Record<string, unknown> {
+  if (value.status !== undefined || value.content !== undefined) return value
+  if (value.envelopeVersion !== undefined) return value
+  if (!isObject(value.binding) || typeof value.decision !== 'string' || !CONTROL_DECISIONS.has(value.decision)) return value
+  const next: Record<string, unknown> = { ...value, envelopeVersion: 2 }
+  if (!Array.isArray(next.actions)) next.actions = []
+  if (next.planProposal === undefined) next.planProposal = null
+  if (!Array.isArray(next.candidateDiffs)) next.candidateDiffs = []
+  if (!Array.isArray(next.evidenceRequests)) next.evidenceRequests = []
+  if (!Array.isArray(next.uncertainties)) next.uncertainties = []
+  if (next.waitSpec === undefined) next.waitSpec = null
+  if (typeof next.userMessage !== 'string') next.userMessage = ''
+  if (next.decision !== 'finish' && next.completionCheck === undefined) next.completionCheck = null
+  if (isObject(next.completionCheck)) {
+    const check = { ...next.completionCheck }
+    if (!Array.isArray(check.unresolvedUncertaintyIds) && Array.isArray(check.unresolvedUncertainties)) {
+      check.unresolvedUncertaintyIds = check.unresolvedUncertainties
+    }
+    delete check.unresolvedUncertainties
+    delete check.verified
+    if (!Array.isArray(check.requiredEvidenceRefs)) check.requiredEvidenceRefs = []
+    if (!Array.isArray(check.requiredActions)) check.requiredActions = []
+    if (!Array.isArray(check.unresolvedUncertaintyIds)) check.unresolvedUncertaintyIds = []
+    if (typeof check.summary !== 'string') check.summary = typeof next.userMessage === 'string' ? next.userMessage : ''
+    if (typeof check.taskId !== 'string' && typeof value.binding.taskId === 'string') check.taskId = value.binding.taskId
+    next.completionCheck = check
+  }
+  return next
+}
+
+/** Keep the latest user turn when token bounding drops the oldest history groups.
+ * GLM rejects a chat request whose messages contain no user role. */
+export function retainLatestUserTurn(history: readonly LlmMessage[], selected: readonly LlmMessage[]): LlmMessage[] {
+  if (selected.some((message) => message.role === 'user' && message.content.trim())) return [...selected]
+  const latestUser = [...history].reverse().find((message) => message.role === 'user' && message.content.trim())
+  return latestUser ? [latestUser, ...selected] : [...selected]
 }
 
 /** An unwrapped answer may be retained for repair. It has no control authority. */

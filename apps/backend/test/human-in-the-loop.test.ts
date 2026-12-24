@@ -9,7 +9,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding, ServerEve
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match)
   return JSON.parse(match[0])
 }
@@ -78,7 +78,7 @@ function fixture(actor: (request: LlmChatRequest) => LlmChatResponse, options: P
 test('human-in-the-loop stays on by default and ask_user pauses for a person', async () => {
   let prompt = ''
   const f = fixture(request => {
-    prompt = request.messages[0]?.content ?? ''
+    prompt = request.messages.map(message => message.content).join('\n') ?? ''
     return ask(request)
   }, { planningRequired: true })
   try {

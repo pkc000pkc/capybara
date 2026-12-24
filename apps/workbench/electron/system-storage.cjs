@@ -77,9 +77,10 @@ function ensureSystemStorage({ homeDirectory = os.homedir(), env = process.env }
   if (!runtimeEnv.LLM_MODEL && typeof configLlm.model === "string") runtimeEnv.LLM_MODEL = configLlm.model;
   if (!runtimeEnv.LLM_BASE_URL && typeof configLlm.baseUrl === "string") runtimeEnv.LLM_BASE_URL = configLlm.baseUrl;
   if (!runtimeEnv.LLM_PROTOCOL && typeof configLlm.protocol === "string") runtimeEnv.LLM_PROTOCOL = configLlm.protocol;
-  if (!runtimeEnv.LLM_API_KEY && !runtimeEnv.API_KEY && !runtimeEnv.OPENAI_API_KEY && typeof credentialLlm.apiKey === "string" && credentialLlm.apiKey.trim()) {
+  if (!runtimeEnv.LLM_API_KEY && !runtimeEnv.API_KEY && !runtimeEnv.OPENAI_API_KEY && !runtimeEnv.BIGMODEL_API_KEY && typeof credentialLlm.apiKey === "string" && credentialLlm.apiKey.trim()) {
     runtimeEnv.LLM_API_KEY = credentialLlm.apiKey.trim();
   }
+  if (!runtimeEnv.LLM_API_KEY && runtimeEnv.BIGMODEL_API_KEY) runtimeEnv.LLM_API_KEY = String(runtimeEnv.BIGMODEL_API_KEY).trim();
   return { root, logsDirectory, configFile, credentialsFile, projectsFile, runtimeEnv };
 }
 

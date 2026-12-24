@@ -16,7 +16,7 @@ import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 const fixtureFile = fileURLToPath(new URL('./fixtures/mcp-fixture.mjs', import.meta.url))
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  return JSON.parse(request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+  return JSON.parse([...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
 }
 function reply(request: LlmChatRequest, changes: Partial<ControlEnvelopeV2>): LlmChatResponse {
   return { provider: 'custom', model: 'mcp-test', text: JSON.stringify({ envelopeVersion: 2, binding: binding(request), decision: 'continue', userMessage: '', actions: [], planProposal: null,
@@ -101,7 +101,7 @@ for (const mode of ['cancel', 'headless'] as const) test(`MCP URL input ${mode} 
     }
     if (round === 3) {
       assert.ok(view?.urls?.length)
-      const runtimeState = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId"') && line.includes('"inputRequests"'))!)
+      const runtimeState = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').find(line => line.startsWith('{"taskId"') && line.includes('"inputRequests"'))!)
       const waitSpec = runtimeState.mcp.inputRequests.find((item: { id: string }) => item.id === view.id)?.waitSpec
       assert.equal(waitSpec?.signalType, 'runtime')
       assert.equal(waitSpec?.condition.eventType, 'mcp.input.responded')
@@ -166,11 +166,11 @@ test('an opted-in MCP form uses bound human replies and continues the original r
     switch (++round) {
       case 1: return call('load_resources', 'load-form-reader', { ids: ['mcp:evidence:lookup'] })
       case 2:
-        assert.doesNotMatch(request.messages[0]!.content, /MCP 工具需要人工输入时/)
+        assert.doesNotMatch(request.messages.map(message => message.content).join('\n'), /MCP 工具需要人工输入时/)
         return call(mcpToolName('evidence', 'lookup'), 'original-form-call', { key: 'original-key' })
       case 3:
       case 5: {
-        assert.match(request.messages[0]!.content, /MCP 工具需要人工输入时/)
+        assert.match(request.messages.map(message => message.content).join('\n'), /MCP 工具需要人工输入时/)
         const snapshot = active.getSnapshot(0)
         const form = snapshot.mcp!.inputRequests?.[0]
         assert.ok(form, JSON.stringify({ servers: snapshot.mcp?.servers, error: snapshot.observations.items.at(-1)?.error }))
@@ -370,7 +370,7 @@ for (const scenario of ['read', 'write', 'decline', 'disconnect'] as const) {
       }
       if (scenario !== 'disconnect' && round === 7) {
         receiptId = toolResult('workflow-form-6').runtime_receipt.resultArtifactId
-        assert.ok(request.messages[0]!.content.includes(`"inputReceiptId":"${receiptId}"`))
+        assert.ok(request.messages.map(message => message.content).join('\n').includes(`"inputReceiptId":"${receiptId}"`))
         return call('resume_workflow', 'workflow-form-wrong', { workflow_id: workflowId, input_receipt_id: 'wrong-receipt' })
       }
       if (scenario !== 'disconnect' && round === 8) {
@@ -497,7 +497,7 @@ for (const scenario of ['reconnect', 'revoked'] as const) {
         case 3: {
           const records = JSON.parse(fs.readFileSync(path.join(f.root, 'operation-records.json'), 'utf8'))
           operationId = Object.keys(records)[0]!
-          assert.ok(request.messages[0]!.content.includes('"verificationPollIntervalMs":1000'))
+          assert.ok(request.messages.map(message => message.content).join('\n').includes('"verificationPollIntervalMs":1000'))
           return call('create_wait_deadline', 'mcp-wait-deadline', { timeout_ms: scenario === 'reconnect' ? 30000 : 9000 })
         }
         case 4: {
@@ -643,7 +643,7 @@ for (const outcome of ['applied', 'not_applied'] as const) test(`MCP ${outcome} 
   const restoredEvents: ServerEvent[] = []
   const forgedView = () => path.join(f.root, 'verification-view')
   const f = fixture(request => {
-    if (request.messages[0]?.content.includes('# Capybara Context Organizer Prompt')) {
+    if (request.messages.map(message => message.content).join('\n').includes('# Capybara Context Organizer Prompt')) {
       const { organizationVersion, snapshotId, mode } = JSON.parse(request.messages[1]!.content)
       return { provider: 'custom', model: 'mcp-test', raw: {}, text: JSON.stringify({ organizationVersion, snapshotId, mode,
         observations: [], diffProposals: [], archiveProposals: [], recallProposals: [], coverageProposal: null, uncertainties: [] }) }
@@ -655,7 +655,7 @@ for (const outcome of ['applied', 'not_applied'] as const) test(`MCP ${outcome} 
       const original = result('original-write')
       assert.equal(original.runtime_receipt.source.outcome, 'unknown')
       assert.equal(original.runtime_receipt.source.operationId, operationId)
-      assert.match(request.messages[0]!.content, new RegExp(operationId))
+      assert.match(request.messages.map(message => message.content).join('\n'), new RegExp(operationId))
       assert.ok(request.tools?.some(tool => tool.name === 'verify_mcp_side_effect'))
       fs.writeFileSync(forgedView(), '00000000-0000-4000-8000-000000000000')
       return call('verify_mcp_side_effect', 'misbound-read', { operation_id: operationId })
@@ -742,7 +742,7 @@ for (const scenario of ['applied', 'not_applied', 'missing_output', 'late_output
   let verificationReceiptId = '', verificationArtifactId = '', supplementalArtifactId = ''
   let restored: RuntimeLoop | undefined, stale: RuntimeLoopState | undefined
   const f = fixture(request => {
-    if (request.messages[0]?.content.includes('# Capybara Context Organizer Prompt')) {
+    if (request.messages.map(message => message.content).join('\n').includes('# Capybara Context Organizer Prompt')) {
       const { organizationVersion, snapshotId, mode } = JSON.parse(request.messages[1]!.content)
       return { provider: 'custom', model: 'mcp-test', raw: {}, text: JSON.stringify({ organizationVersion, snapshotId, mode,
         observations: [], diffProposals: [], archiveProposals: [], recallProposals: [], coverageProposal: null, uncertainties: [] }) }

@@ -10,6 +10,8 @@ export interface LlmMessage {
   name?: string
   toolCallId?: string
   toolCalls?: LlmToolCall[]
+  /** Hidden reasoning returned by thinking models. GLM tool rounds must send it back. */
+  reasoningContent?: string
 }
 
 export interface LlmToolDefinition {
@@ -30,6 +32,8 @@ export interface LlmUsage {
   outputTokens?: number
   totalTokens?: number
   cacheReadTokens?: number
+  /** Parsed provider usage object, kept so later totals can use whatever fields arrived. */
+  parsed?: Record<string, unknown>
 }
 
 export interface LlmRetryNotification {
@@ -124,6 +128,7 @@ export interface LlmChatResponse {
   finishReason?: string
   usage?: LlmUsage
   raw: unknown
+  reasoningContent?: string
 }
 
 export type LlmTextDeltaHandler = (delta: string) => void

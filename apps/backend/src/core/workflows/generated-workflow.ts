@@ -771,6 +771,116 @@ function normalizeWorkflowValue(value: unknown): unknown {
   return value
 }
 
+/** Rewrite the JavaScript predicates models commonly emit into JSONata. Quoted text is left unchanged. */
+export function rewriteJavascriptWorkflowPredicate(expression: string): string {
+  let rewritten = ''
+  for (let index = 0; index < expression.length;) {
+    const quote = expression[index]
+    if (quote === '"' || quote === "'" || quote === '`') {
+      const end = readQuoted(expression, index)
+      rewritten += expression.slice(index, end)
+      index = end
+      continue
+    }
+    if (expression.startsWith('===', index)) {
+      rewritten += '='
+      index += 3
+      continue
+    }
+    if (expression.startsWith('!==', index)) {
+      rewritten += '!='
+      index += 3
+      continue
+    }
+    if (expression.startsWith('&&', index)) {
+      rewritten += ' and '
+      index += 2
+      continue
+    }
+    if (expression.startsWith('||', index)) {
+      rewritten += ' or '
+      index += 2
+      continue
+    }
+    if (expression.startsWith('.includes(', index)) {
+      const receiver = readTrailingPath(rewritten)
+      const argument = readBalancedArgument(expression, index + '.includes('.length)
+      if (receiver && argument) {
+        rewritten = `${rewritten.slice(0, rewritten.length - receiver.length)}$contains(${receiver}, ${argument.value})`
+        index = argument.end
+        continue
+      }
+    }
+    rewritten += expression[index]
+    index += 1
+  }
+  return rewritten
+}
+
 export async function assertWorkflowValue(input: unknown, expression: string, data: WorkflowExecutionData): Promise<boolean> {
-  return Boolean(await evaluateWorkflowExpression(expression, input, { steps: data.steps }))
+  const rewritten = rewriteJavascriptWorkflowPredicate(expression)
+  const bindings = { steps: data.steps }
+  if (Boolean(await evaluateWorkflowExpression(rewritten, input, bindings))) return true
+  // Models sometimes address the step input as `input.*` even though the
+  // assertion root is already that object. Retry the wrapped root only when
+  // the prefixed path is absent, so a real `input` field still decides.
+  if (!expressionUsesInputPrefix(rewritten) || hasOwnInputField(input) || !prefixedInputPathMissing(input, rewritten)) return false
+  return Boolean(await evaluateWorkflowExpression(rewritten, { input }, bindings))
+}
+
+function readQuoted(expression: string, start: number): number {
+  const quote = expression[start]
+  let index = start + 1
+  while (index < expression.length) {
+    if (expression[index] === '\\') {
+      index += 2
+      continue
+    }
+    if (expression[index] === quote) return index + 1
+    index += 1
+  }
+  return expression.length
+}
+
+function readTrailingPath(text: string): string | undefined {
+  const match = text.match(/[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/)
+  return match?.[0]
+}
+
+function readBalancedArgument(expression: string, start: number): { value: string; end: number } | undefined {
+  let depth = 1
+  for (let index = start; index < expression.length; index += 1) {
+    const quote = expression[index]
+    if (quote === '"' || quote === "'" || quote === '`') {
+      index = readQuoted(expression, index) - 1
+      continue
+    }
+    if (expression[index] === '(') depth += 1
+    if (expression[index] === ')') {
+      depth -= 1
+      if (depth === 0) return { value: expression.slice(start, index).trim(), end: index + 1 }
+    }
+  }
+  return undefined
+}
+
+function expressionUsesInputPrefix(expression: string): boolean {
+  return /(^|[^A-Za-z0-9_$.])input\./.test(expression)
+}
+
+function hasOwnInputField(input: unknown): boolean {
+  return typeof input === 'object' && input !== null && !Array.isArray(input) && Object.hasOwn(input, 'input')
+}
+
+function prefixedInputPathMissing(input: unknown, expression: string): boolean {
+  const paths = [...expression.matchAll(/(?:^|[^A-Za-z0-9_$.])(input(?:\.[A-Za-z_$][\w$]*)+)/g)].map((match) => match[1]!)
+  if (paths.length === 0) return false
+  return paths.every((path) => {
+    try {
+      readPath(input, path)
+      return false
+    } catch {
+      return true
+    }
+  })
 }

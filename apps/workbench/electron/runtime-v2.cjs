@@ -239,7 +239,7 @@ function loadLlmConfig(env = process.env) {
   const baseUrl = String(env.LLM_BASE_URL || (provider === "deepseek" ? "https://api.deepseek.com/v1" : "https://api.openai.com/v1")).replace(/\/$/, "");
   const model = String(env.LLM_MODEL || (provider === "deepseek" ? "deepseek-chat" : "gpt-6-luna")).trim();
   const protocol = String(env.LLM_PROTOCOL || "chat-completions").trim().toLowerCase();
-  const apiKey = String(env.LLM_API_KEY || env.API_KEY || env.OPENAI_API_KEY || "").trim();
+  const apiKey = String(env.LLM_API_KEY || env.API_KEY || env.OPENAI_API_KEY || env.BIGMODEL_API_KEY || "").trim();
   return {
     provider,
     baseUrl,

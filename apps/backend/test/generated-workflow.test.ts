@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   assertWorkflowValue,
+  rewriteJavascriptWorkflowPredicate,
   compileGeneratedWorkflow,
   evaluateWorkflowExpression,
   classifyAssertRepairOutput,
@@ -82,6 +83,26 @@ test('deterministic workflow transforms map, dedupe, select fields, group and as
   await assert.rejects(() => assertWorkflowValue({ total: 3 }, 'total = 4', data).then(value => {
     if (!value) throw new Error('assertion failed')
   }), /assertion failed/)
+})
+
+test('workflow assertions rewrite JavaScript predicates and accept an input prefix only when that path is missing', async () => {
+  const updateResult = {
+    ok: true,
+    run: { status: 'succeeded', pageFileUrl: 'file:///tmp/market-research/pages/index.html' },
+  }
+  const javascript = "input.updateResult.ok === true && input.updateResult.run.status === 'succeeded' && input.updateResult.run.pageFileUrl.includes('index.html')"
+  assert.equal(
+    rewriteJavascriptWorkflowPredicate(javascript).replace(/\s+/g, ' '),
+    "input.updateResult.ok = true and input.updateResult.run.status = 'succeeded' and $contains(input.updateResult.run.pageFileUrl, 'index.html')",
+  )
+  assert.equal(await assertWorkflowValue({ updateResult }, javascript, data), true)
+  assert.equal(await assertWorkflowValue({ updateResult }, "input.updateResult.ok = true and input.updateResult.run.status = 'succeeded' and $contains(input.updateResult.run.pageFileUrl, 'index.html')", data), true)
+  assert.equal(await assertWorkflowValue({ updateResult: { ...updateResult, ok: false } }, javascript, data), false)
+  assert.equal(await assertWorkflowValue({
+    input: { updateResult: { ...updateResult, ok: false } },
+    updateResult,
+  }, 'input.updateResult.ok = true', data), false)
+  assert.equal(await assertWorkflowValue({ updateResult }, "updateResult.run.pageFileUrl.includes('missing.html')", data), false)
 })
 
 test('deterministic workflow operators cover filtering, partitioning, pagination, reduction and normalization', async () => {

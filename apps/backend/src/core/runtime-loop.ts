@@ -93,9 +93,12 @@ import { createEastmoneyMarketDataProvider } from '#core/market-data-eastmoney-p
 import {
   addResearchAgreement,
   loadResearchGoal,
+  closeMarketResearchApplication,
+  loadShapedResearchApplication,
   marketResearchApplicationFor,
   rememberResearchContextEntry,
   researchAgentInstruction,
+  researchAgreementClauses,
   researchContextBody,
   researchContextEntryId,
   setResearchGoal,
@@ -105,6 +108,26 @@ import {
   type ResearchPageSpec,
 } from '#core/market-research-loop'
 import { writeResearchContextNote } from '#core/market-research-context'
+import {
+  CONTEXT_CACHE_UPDATE_MESSAGE_NAME,
+  RUNTIME_CACHE_STATE_MESSAGE_NAME,
+  compressContextCacheVariable,
+  contextCachePrefixSection,
+  contextCachePrefixUpdate,
+  contextCacheVariableSection,
+  emptyContextCacheVariable,
+  materializeContextCacheVariable,
+  replaceContextCacheSystem,
+  type ContextCacheVariable,
+} from '#core/context-cache-assembly'
+import {
+  CACHE_MEASUREMENT_RELATIVE_PATH,
+  cacheMeasurementExport,
+  parsedUsageRecord,
+  totalCacheHitAfterTask,
+  type CacheHitTaskTotal,
+  type CacheRequestDetail,
+} from '#core/cache-hit-measurement'
 import type { MarketResearchProviders } from '#core/market-research-service'
 import { createHttpReportProvider } from '#core/report-http-provider'
 import { ProjectArtifactIndex } from '#core/project-artifact-index'
@@ -138,7 +161,7 @@ import {
   isObject,
   type ModelOutput,
   ModelOutputStream,
-  parseModelOutput, isStructuredReplyDraft,
+  parseModelOutput, isStructuredReplyDraft, retainLatestUserTurn,
   renderFileQuotes,
   runtimeCacheMessages,
   textDiff,
@@ -274,6 +297,7 @@ import { reflectionRequest, validateReflection, type ReflectionInput, type Refle
 import { acceptRuntimePlan, CompletionProposalError, ContextDiffProposalError, ControlEnvelopeFieldError, ControlPayloadError, emptyTaskControl, planProposalForAmendment, planProposalForProgress, requiresChildResult, resumeRuntimePlan } from '#core/runtime-control'
 import {
   buildV2RuntimePrompt,
+  buildV2RuntimeVolatileState,
   constitutionPrompt,
   V2_CONSTITUTION_REVISION,
   renderV2Prompt,
@@ -496,6 +520,39 @@ const STAGE_OUTPUT_BUDGETS: Readonly<Record<RuntimeExecutionState['phase'], numb
   blocked: 4_096,
 }
 
+function normalizeResearchAgreements(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('[')) return value
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((item) => typeof item === 'string' && item.trim())) return parsed
+  } catch {
+    return value
+  }
+  return value
+}
+
+function compactSystemPrefixForWindow(prefix: string): string {
+  return prefix.replace(/--- harness: [^\n]+ ---\n[\s\S]*?(?=\n--- harness: |\nAvailable skills:|$)/g, (block) => {
+    const name = block.match(/--- harness: ([^\n]+)/)?.[1] ?? 'harness'
+    const harnessName = name.replace(/\s*---\s*$/, '')
+    return `--- harness: ${harnessName} ---\n[harness text omitted to fit the context window]\n`
+  })
+}
+
+function estimateProviderInputTokens(serialized: string): number {
+  let ascii = 0
+  let wide = 0
+  for (const character of serialized) {
+    if ((character.codePointAt(0) ?? 0) > 127) wide += 1
+    else ascii += 1
+  }
+  // GLM counts CJK near one token per character. ASCII JSON is closer to
+  // one token per three characters than the local length/4 heuristic.
+  return Math.ceil(wide + ascii / 3)
+}
+
 function compactToolSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactToolSchema)
   if (!value || typeof value !== 'object') return value
@@ -594,6 +651,7 @@ export class RuntimeLoop extends Loop {
   private readonly runtimeActivityState = new RuntimeActivityState()
   private contextHistory = new ContextHistory()
   private historySessionId?: string
+  private researchCallbackWroteBackRunId?: string
   private readonly contextOrganization: NonNullable<RuntimeLoopOptions['contextOrganization']>
   private readonly contextAssistant: NonNullable<RuntimeLoopOptions['contextAssistant']>
   private auxiliaryRunner?: RuntimeAuxiliaryRunner
@@ -710,6 +768,7 @@ export class RuntimeLoop extends Loop {
   private pauseCorrelationId?: string
   private readonly messages: ChatMessage[] = []
   private llmMessages: LlmMessage[] = []
+  private lastModelReasoningContent: string | undefined
   private pendingToolCalls = new Map<string, ToolCallRequest>()
   private pendingWorkflowCalls = new Map<string, ToolCallRequest>()
   /**
@@ -727,6 +786,12 @@ export class RuntimeLoop extends Loop {
   private continuationRound = 0
   private assertExpressionRepairs = 0
   private runUsage: LlmUsage = {}
+  private contextCacheVariable: ContextCacheVariable = emptyContextCacheVariable()
+  private cacheRequestDetails: CacheRequestDetail[] = []
+  private cacheHitTotals: CacheHitTaskTotal[] = []
+  private latestRuntimeCachePayload: Record<string, unknown> | undefined
+  private providerInputTokenRatio = 1
+  private lastOutboundProviderEstimate = 0
   private variables = { revision: 1, value: clone(INITIAL_VARIABLES) }
   private loopIteration = 0
   private loopVariableBaseline = clone(INITIAL_VARIABLES)
@@ -1046,6 +1111,7 @@ export class RuntimeLoop extends Loop {
     } catch (error) { this.close(); throw error }
     this.contextBuilder.onRender((event) => this.handleContextRender(event))
     this.projectResources.onChange((change) => this.handleProjectResourceChange(change))
+    this.restoreResearchApplication()
   }
 
   override close(): void {
@@ -1058,6 +1124,12 @@ export class RuntimeLoop extends Loop {
     this.mcpWaitProbe?.abort()
     this.releasePauseWaiters()
     this.abortActiveWork()
+    if (this.run.runId && this.cacheRequestDetails.some((detail) => detail.runId === this.run.runId)
+      && !['completed', 'failed', 'cancelled', 'interrupted'].includes(this.run.status)) {
+      this.finalizeCacheHitTotal()
+    } else {
+      this.persistCacheMeasurement()
+    }
     this.childService?.close()
     this.auxiliaryRunner?.close()
     this.modelMeter?.close()
@@ -1066,6 +1138,7 @@ export class RuntimeLoop extends Loop {
     this.projectResources.close()
     this.projectContextStore.close()
     this.waitStore?.close()
+    if (!this.childAgentMode) void closeMarketResearchApplication(this.projectDir)
   }
 
   /** Desktop/service shutdown can await transport and child-process teardown. */
@@ -1438,6 +1511,9 @@ export class RuntimeLoop extends Loop {
       loopIteration: this.loopIteration,
       loopVariableBaseline: this.loopVariableBaseline,
       runUsage: this.runUsage,
+      contextCacheVariable: this.contextCacheVariable,
+      cacheRequestDetails: this.cacheRequestDetails,
+      cacheHitTotals: this.cacheHitTotals,
       ...(this.reflectionRecordId ? { reflectionRecordId: this.reflectionRecordId } : {}),
       ...(this.reflectionFailure ? { reflectionFailure: this.reflectionFailure } : {}),
       contextDocument: contextDocumentState.document,
@@ -1719,10 +1795,10 @@ export class RuntimeLoop extends Loop {
     }
   }
 
-  private recordContextTrainingSample(contextDocumentState: ReturnType<ContextDocumentEngine['exportState']>): string {
+  private recordContextTrainingSample(contextDocumentState: ReturnType<ContextDocumentEngine['exportState']>, sampleId?: string): string {
     const document = contextDocumentState.document
     const projectContextState = this.projectContextDocumentEngine.exportState()
-    const sampleId = `context-training:${document.sessionId}:${this.run.runId ?? 'idle'}:${document.revision}`
+    sampleId ??= `context-training:${document.sessionId}:${this.run.runId ?? 'idle'}:${document.revision}`
     if (this.contextTrainingRecorder.get(sampleId)) return sampleId
     const systemPrompt = document.sections.find((section) => section.kind === 'system')?.content ?? ''
     const cache = document.candidates.map((candidate) => ({
@@ -1796,9 +1872,22 @@ export class RuntimeLoop extends Loop {
   private recordTrainingProposal(proposals: RuntimeContextDiffProposal[]): string {
     const first = proposals[0]
     if (!first) throw new Error('TRAINING_PROPOSAL_EMPTY')
-    const sampleId = this.recordContextTrainingSample(this.contextDocumentEngine.exportState())
-    const existing = this.contextTrainingRecorder.get(sampleId)
-    if (!existing?.proposal) {
+    const contextDocumentState = this.contextDocumentEngine.exportState()
+    const document = contextDocumentState.document
+    const baseId = `context-training:${document.sessionId}:${this.run.runId ?? 'idle'}:${document.revision}`
+    // A stable system prefix no longer bumps the document revision on every
+    // request. Keep the revision key for the first proposal so later snapshots
+    // still attach to that sample, and open a new sample only when this
+    // revision already recorded a different proposal.
+    this.recordContextTrainingSample(contextDocumentState, baseId)
+    const existing = this.contextTrainingRecorder.get(baseId)
+    const sampleId = existing?.proposal
+      ? this.recordContextTrainingSample(
+        contextDocumentState,
+        `${baseId}:${proposals.map((proposal) => proposal.id).join('|')}`,
+      )
+      : baseId
+    if (!this.contextTrainingRecorder.get(sampleId)?.proposal) {
       this.contextTrainingRecorder.recordProposal(sampleId, {
         baseRevision: first.baseRevision,
         operations: proposals.map((proposal) => this.trainingOperationFromProposal(proposal)),
@@ -1970,6 +2059,11 @@ export class RuntimeLoop extends Loop {
     this.assertExpressionRepairs = state.assertExpressionRepairs ?? 0
     this.loopIteration = state.loopIteration ?? 0
     this.runUsage = clone(state.runUsage)
+    this.contextCacheVariable = state.contextCacheVariable
+      ? { ...emptyContextCacheVariable(), ...clone(state.contextCacheVariable), prefix: state.contextCacheVariable.prefix ?? '' }
+      : emptyContextCacheVariable()
+    this.cacheRequestDetails = clone(state.cacheRequestDetails ?? [])
+    this.cacheHitTotals = clone(state.cacheHitTotals ?? [])
     this.reflectionRecordId = state.reflectionRecordId
     this.reflectionFailure = state.reflectionFailure
 
@@ -2667,6 +2761,9 @@ export class RuntimeLoop extends Loop {
   private emitRun(correlationId?: string): void {
     this.snapshotRevision += 1
     this.emit('run.state.changed', clone(this.run), correlationId)
+    if (['completed', 'failed', 'cancelled', 'interrupted'].includes(this.run.status)) {
+      this.finalizeCacheHitTotal(correlationId)
+    }
   }
 
   private waitBinding(): RuntimeRequestBinding {
@@ -3062,6 +3159,7 @@ export class RuntimeLoop extends Loop {
     this.continuationRound = 0
     this.assertExpressionRepairs = 0
     this.runUsage = {}
+    this.cacheRequestDetails = []
     this.loopIteration = 0
     const latestContext = this.pendingContextRevisionId ?? this.contextItems.at(-1)?.id
     if (latestContext) this.applyContextRevision(latestContext, correlationId)
@@ -4963,6 +5061,15 @@ export class RuntimeLoop extends Loop {
     (entry) => this.projectContextStore.commits.appendMessage(sessionId, entry))
   }
 
+  private assistantHistoryMessage(response: LlmChatResponse, extra: Partial<LlmMessage> = {}): LlmMessage {
+    return {
+      role: 'assistant',
+      content: extra.content ?? response.text,
+      ...(extra.toolCalls ? { toolCalls: extra.toolCalls } : {}),
+      ...(response.reasoningContent ? { reasoningContent: response.reasoningContent } : {}),
+    }
+  }
+
   private appendRuntimeMessage(message: LlmMessage, origin: ContextHistoryMessage['origin'] = message.role === 'tool' ? 'tool' : message.role === 'user' ? 'runtime' : 'model', sourceArtifactId?: string): void {
     this.appendContextHistory(message, origin, sourceArtifactId)
     this.llmMessages.push(message)
@@ -5043,11 +5150,13 @@ export class RuntimeLoop extends Loop {
   }
 
   private async organizeRuntimeContext(correlationId: string, generation: number): Promise<void> {
+    // A page callback already carries the request. Do not organize before the model answers.
+    if (this.researchCallbackRun()) return
     const latestSequence = this.contextHistory.size
     if (!latestSequence || this.lastOrganizationAttemptSequence === latestSequence || this.pendingToolCalls.size || this.pendingWorkflowCalls.size) return
     const pending = this.contextHistory.pendingGroups()
     const minGroups = this.contextOrganization.minGroups ?? 8
-    const rawHistory = this.contextHistory.project()
+    const rawHistory = this.contextHistory.project().filter((message) => message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME)
     const pressureLimit = this.availableInputTokens() * 0.25
     const settings = this.projectResources.readSettings()
     const version = settings.context_organization_version
@@ -5262,15 +5371,63 @@ export class RuntimeLoop extends Loop {
 
     // Keep a small safety margin between history selection and the hard
     // request guard after the complete request envelope is serialized.
-    const maxTokens = Math.max(
-      0,
-      Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128,
-    )
+    const availableTokens = Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens)
+    const organizationMaxTokens = Math.max(0, availableTokens - 128)
+    // Bounding may compact history, so it keeps a larger serialization reserve
+    // than the uncovered-history check. The default window still rejects a
+    // request whose serialized body exceeds the available input budget.
+    const maxTokens = Math.max(0, availableTokens - 512)
     if (this.contextOrganization.enabled) {
       const complete = [system, ...groups.flat()]
-      if (this.estimatedModelInputTokens(complete, tools) > maxTokens) throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
-        { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
-      return complete
+      if (this.estimatedModelInputTokens(complete, tools) <= organizationMaxTokens) return complete
+      // Keep the stored observations. Only the outbound request is compacted so
+      // the next model step can continue inside the default input budget.
+      const fitted = this.fitOrganizedModelMessages(system, groups.flat(), tools, organizationMaxTokens)
+      if (this.estimatedModelInputTokens(fitted, tools) <= organizationMaxTokens) return fitted
+      // Compaction was not enough. Keep the newest groups that fit; originals stay stored.
+      const fittedSystem = fitted[0] ?? system
+      const fittedHistory = fitted.slice(1)
+      const fittedGroups: LlmMessage[][] = []
+      for (let index = 0; index < fittedHistory.length;) {
+        const message = fittedHistory[index]
+        if (!message || message.role === 'tool') {
+          index += 1
+          continue
+        }
+        if (message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0) {
+          const group: LlmMessage[] = [message]
+          index += 1
+          while (fittedHistory[index]?.role === 'tool') {
+            group.push(fittedHistory[index] as LlmMessage)
+            index += 1
+          }
+          fittedGroups.push(group)
+          continue
+        }
+        fittedGroups.push([message])
+        index += 1
+      }
+      const selected: LlmMessage[] = []
+      for (let index = fittedGroups.length - 1; index >= 0; index -= 1) {
+        const group = fittedGroups[index] ?? []
+        const candidate = [...group, ...selected]
+        if (this.estimatedModelInputTokens([fittedSystem, ...candidate], tools) > organizationMaxTokens) break
+        selected.unshift(...group)
+      }
+      const latestUser = [...fittedHistory].reverse().find((message) => message.role === 'user' && !message.name)
+      if (latestUser && !selected.includes(latestUser) && this.estimatedModelInputTokens([fittedSystem, latestUser, ...selected], tools) <= organizationMaxTokens) {
+        selected.unshift(latestUser)
+      }
+      for (const message of fittedHistory) {
+        if ((message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME || message.name === CONTEXT_CACHE_UPDATE_MESSAGE_NAME) && !selected.includes(message)) {
+          selected.unshift(message)
+        }
+      }
+      if (selected.length === 0 || this.estimatedModelInputTokens([fittedSystem, ...selected], tools) > organizationMaxTokens) {
+        throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
+          { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens: organizationMaxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
+      }
+      return [fittedSystem, ...selected]
     }
     let boundedSystem = system
     if (this.estimatedModelInputTokens([boundedSystem], tools) > maxTokens) {
@@ -5288,13 +5445,236 @@ export class RuntimeLoop extends Loop {
       }
     }
     const selected: LlmMessage[] = []
+    const latestToolGroup = [...groups].reverse().find((group) => group[0]?.role === 'assistant' && (group[0].toolCalls?.length ?? 0) > 0)
+    const newest = groups[groups.length - 1]
+    // Keep the newest group and the latest tool round even if they do not fit
+    // yet. Compaction can shrink their bodies without dropping the round.
+    const pinned = new Set<LlmMessage[]>()
+    if (newest) pinned.add(newest)
+    if (latestToolGroup) pinned.add(latestToolGroup)
+    for (const group of groups) {
+      const name = group[0]?.name
+      if (name === RUNTIME_CACHE_STATE_MESSAGE_NAME || name === CONTEXT_CACHE_UPDATE_MESSAGE_NAME) pinned.add(group)
+    }
     for (let index = groups.length - 1; index >= 0; index -= 1) {
       const group = groups[index] ?? []
+      if (pinned.has(group)) {
+        selected.unshift(...group)
+        continue
+      }
       const candidate = [...group, ...selected]
       if (this.estimatedModelInputTokens([boundedSystem, ...candidate], tools) > maxTokens) break
       selected.unshift(...group)
     }
-    return [boundedSystem, ...selected]
+    // Dropping the oldest group can remove the only user turn. GLM then
+    // rejects the next request as illegal messages (HTTP 400 / 1214).
+    const retained = retainLatestUserTurn(history, selected)
+    return this.fitBoundedHistory(boundedSystem, retained, tools, maxTokens)
+  }
+
+  private fitBoundedHistory(
+    system: LlmMessage,
+    history: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    maxTokens: number,
+  ): LlmMessage[] {
+    let boundedSystem = system
+    let view = [...history]
+    const fits = () => this.estimatedModelInputTokens([boundedSystem, ...view], tools) <= maxTokens
+    const latestToolIndex = () => {
+      for (let index = view.length - 1; index >= 0; index -= 1) {
+        if (view[index]?.role === 'assistant' && (view[index]?.toolCalls?.length ?? 0) > 0) return index
+      }
+      return -1
+    }
+    while (!fits()) {
+      const userIndex = view.findIndex((message) => message.role === 'user' && !message.name)
+      const latest = latestToolIndex()
+      const dropIndex = view.findIndex((message, index) => index !== userIndex
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+        && message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && (latest < 0 || index < latest))
+      if (dropIndex < 0) break
+      const drop = view[dropIndex]
+      if (drop?.role === 'assistant' && (drop.toolCalls?.length ?? 0) > 0) {
+        let end = dropIndex + 1
+        while (view[end]?.role === 'tool') end += 1
+        view.splice(dropIndex, end - dropIndex)
+        continue
+      }
+      view.splice(dropIndex, 1)
+    }
+    if (!fits()) {
+      const latest = latestToolIndex()
+      view = view.map((message, index) => index < latest || latest < 0 ? this.compactOutboundToolMessage(message) : message)
+    }
+    if (!fits()) {
+      const latest = latestToolIndex()
+      view = view.map((message, index) => index >= latest && latest >= 0 ? this.compactOutboundToolMessage(message) : message)
+    }
+    if (!fits()) {
+      view = view.map((message) => message.role === 'assistant' && message.reasoningContent
+        ? { ...message, reasoningContent: message.reasoningContent.slice(0, 240) }
+        : message)
+    }
+    if (!fits()) {
+      const overflow = this.estimatedModelInputTokens([boundedSystem, ...view], tools) - maxTokens
+      const maxCharacters = Math.max(512, boundedSystem.content.length - overflow * 4)
+      if (maxCharacters < boundedSystem.content.length) {
+        const headCharacters = Math.floor(maxCharacters * 0.65)
+        const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+        boundedSystem = {
+          ...boundedSystem,
+          content: `${boundedSystem.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? boundedSystem.content.slice(-tailCharacters) : ''}`,
+        }
+      }
+    }
+    return [boundedSystem, ...view]
+  }
+
+  /** Character estimate of the body the hard window guard will measure. */
+  private estimatedHardGuardInputTokens(request: LlmChatRequest, config: { model: string; protocol: string }): number {
+    const internal = JSON.stringify({
+      messages: request.messages,
+      tools: request.tools ?? [],
+      responseFormat: request.responseFormat,
+      clientMetadata: request.clientMetadata,
+      temperature: request.temperature,
+      reasoningEffort: request.reasoningEffort,
+      thinking: request.thinking,
+      maxTokens: request.maxTokens,
+    })
+    const transportMessages = request.messages.map((message) => {
+      if (message.role === 'tool') {
+        return { role: 'tool', content: message.content, tool_call_id: message.toolCallId }
+      }
+      return {
+        role: message.role,
+        content: message.content,
+        ...(message.toolCalls?.length ? {
+          tool_calls: message.toolCalls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+          })),
+        } : {}),
+        ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+      }
+    })
+    const transportTools = (request.tools ?? []).map((tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+    }))
+    const transport = config.protocol === 'chat-completions'
+      ? JSON.stringify({
+        model: config.model,
+        messages: transportMessages,
+        tools: transportTools,
+        thinking: request.thinking ?? { type: 'enabled' },
+        reasoning_effort: request.reasoningEffort ?? 'low',
+        max_tokens: request.maxTokens,
+        stream: true,
+      })
+      : JSON.stringify({
+        model: config.model,
+        instructions: request.messages.find((message) => message.role === 'system')?.content,
+        input: transportMessages.filter((message) => message.role !== 'system'),
+        tools: (request.tools ?? []).map((tool) => ({ type: 'function', name: tool.name, description: tool.description, parameters: tool.parameters })),
+        max_output_tokens: request.maxTokens,
+        stream: true,
+      })
+    // The provider body is what the hard guard measures. Fields added after
+    // bounding are already included in this serialized estimate.
+    return Math.ceil(Math.max(internal.length, transport.length) / 4)
+  }
+
+  /** Compact only the outbound request when the serialized body would miss the hard window. */
+  private fitRequestMessagesToHardWindow(request: LlmChatRequest, config: { model: string; protocol: string }): LlmMessage[] {
+    const limit = this.availableInputTokens()
+    if (this.estimatedHardGuardInputTokens(request, config) <= limit) return request.messages
+    const system = request.messages[0]
+    if (!system || system.role !== 'system') return request.messages
+    let messages = this.fitOrganizedModelMessages(system, request.messages.slice(1), request.tools ?? [], Math.max(0, limit - 512))
+    let next = { ...request, messages }
+    for (let attempt = 0; attempt < 4 && this.estimatedHardGuardInputTokens(next, config) > limit; attempt += 1) {
+      const overflow = this.estimatedHardGuardInputTokens(next, config) - limit
+      const current = next.messages[0]
+      if (!current || current.role !== 'system') break
+      const maxCharacters = Math.max(512, current.content.length - overflow * 4)
+      if (maxCharacters >= current.content.length) break
+      const headCharacters = Math.floor(maxCharacters * 0.65)
+      const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+      const truncated = `${current.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? current.content.slice(-tailCharacters) : ''}`
+      const bindings = current.content.match(/<!-- capybara:context-binding data=\{.*?\} -->/g) ?? []
+      const missingBindings = bindings.filter((binding) => !truncated.includes(binding))
+      messages = [{
+        ...current,
+        content: missingBindings.length ? `${truncated}\n${missingBindings.join('\n')}` : truncated,
+      }, ...next.messages.slice(1).map((message) => this.compactOutboundToolMessage(message))]
+      next = { ...next, messages }
+    }
+    return next.messages
+  }
+
+  /** Shrink tool bodies and the protected system prompt for one outbound request. */
+  private fitOrganizedModelMessages(
+    system: LlmMessage,
+    history: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    maxTokens: number,
+  ): LlmMessage[] {
+    let boundedSystem = system
+    let view = [...history]
+    const fits = () => this.estimatedModelInputTokens([boundedSystem, ...view], tools) <= maxTokens
+    const latestTool = (() => {
+      for (let index = view.length - 1; index >= 0; index -= 1) {
+        if (view[index]?.role === 'assistant' && (view[index]?.toolCalls?.length ?? 0) > 0) return index
+      }
+      return -1
+    })()
+    if (!fits()) {
+      view = view.map((message, index) => index < latestTool || latestTool < 0 ? this.compactOutboundToolMessage(message) : message)
+    }
+    if (!fits()) {
+      view = view.map((message) => this.compactOutboundToolMessage(message))
+    }
+    if (!fits()) {
+      view = view.map((message) => message.role === 'assistant' && message.reasoningContent
+        ? { ...message, reasoningContent: message.reasoningContent.slice(0, 240) }
+        : message)
+    }
+    if (!fits()) {
+      const overflow = this.estimatedModelInputTokens([boundedSystem, ...view], tools) - maxTokens
+      const maxCharacters = Math.max(512, boundedSystem.content.length - overflow * 4)
+      if (maxCharacters < boundedSystem.content.length) {
+        const headCharacters = Math.floor(maxCharacters * 0.65)
+        const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+        boundedSystem = {
+          ...boundedSystem,
+          content: `${boundedSystem.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? boundedSystem.content.slice(-tailCharacters) : ''}`,
+        }
+      }
+    }
+    return [boundedSystem, ...view]
+  }
+
+  private compactOutboundToolMessage(message: LlmMessage): LlmMessage {
+    if (message.role !== 'tool' || message.content.length <= 240) return message
+    let artifactId: string | undefined
+    try {
+      const value = JSON.parse(message.content) as { artifact_id?: unknown; runtime_receipt?: { resultArtifactId?: unknown } }
+      if (typeof value.artifact_id === 'string') artifactId = value.artifact_id
+      else if (typeof value.runtime_receipt?.resultArtifactId === 'string') artifactId = value.runtime_receipt.resultArtifactId
+    } catch { /* Keep a short preview even when the tool body is not JSON. */ }
+    return {
+      ...message,
+      content: JSON.stringify({
+        abbreviated: true,
+        ...(artifactId ? { artifact_id: artifactId } : {}),
+        preview: message.content.slice(0, 160),
+        instruction: 'This tool result was compacted to keep the request inside the input budget. Use read_runtime_artifact if the full result is still required.',
+      }),
+    }
   }
 
   /** A reference already present verbatim in the active Skill needs one body.
@@ -5529,7 +5909,10 @@ export class RuntimeLoop extends Loop {
       ...(controlOnly || controlPlainResponse ? { controlOnlyRepair: true } : {}),
       ...(controlPlainResponse ? { controlPlainResponse: true } : {}) }
     diagnosticLog('model.output_repair', { attempt: repairs + 1, maxAttempts: limit, responseArtifactId })
-    if (responseText) this.appendRuntimeMessage({ role: 'assistant', name: OUTPUT_REPAIR_MESSAGE_NAME, content: responseText }, 'runtime')
+    if (responseText) this.appendRuntimeMessage({
+      role: 'assistant', name: OUTPUT_REPAIR_MESSAGE_NAME, content: responseText,
+      ...(this.lastModelReasoningContent ? { reasoningContent: this.lastModelReasoningContent } : {}),
+    }, 'runtime')
     this.appendRuntimeMessage({ role: 'user', name: OUTPUT_REPAIR_MESSAGE_NAME, content: repairPrompt }, 'runtime')
     this.continuationRound += 1
     this.publishRenderedMessages(correlationId)
@@ -5585,6 +5968,7 @@ export class RuntimeLoop extends Loop {
       this.llmMessages = sanitizedMessages
       this.syncSystemMessages(correlationId)
     }
+    if (this.researchCallbackRun()) await this.writeResearchCallbackResult()
     if (this.contextOrganization.enabled) await this.organizeRuntimeContext(correlationId, generation)
     else await this.compressRuntimeCacheBeforeModel(correlationId, generation)
     if (this.generation !== generation) return
@@ -5639,17 +6023,16 @@ export class RuntimeLoop extends Loop {
     // an organizer attempt failed or a run was resumed from a stale view.
     // Project from ContextHistory so a failed follow-up organization cannot
     // re-expand the request with already-covered native tool transcripts.
-    const retainedHistory: LlmMessage[] = this.contextOrganization.enabled
-      ? this.contextHistory.project(missingExcerptArtifacts.size ? missingExcerptArtifacts : undefined)
-      : missingExcerptArtifacts.size ? this.contextHistory.project(missingExcerptArtifacts)
-        : this.llmMessages[0]?.role === 'system' ? this.llmMessages.slice(1) : this.llmMessages
-    const rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
+    let retainedHistory: LlmMessage[] = this.projectRequestHistory(missingExcerptArtifacts)
+    let rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
     if (previousModel?.detail?.outputRepair === true) {
       for (let index = retainedHistory.length - 1; index >= 0; index -= 1) {
         const question = retainedHistory[index]!
         if (question.name !== OUTPUT_REPAIR_MESSAGE_NAME || question.role !== 'user') continue
         const prior = retainedHistory[index - 1]
-        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) rawHistory.push({ role: prior.role, content: prior.content })
+        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) {
+          rawHistory.push({ role: prior.role, content: prior.content, ...(prior.reasoningContent ? { reasoningContent: prior.reasoningContent } : {}) })
+        }
         rawHistory.push({ role: question.role, content: question.content })
         break
       }
@@ -5756,8 +6139,9 @@ export class RuntimeLoop extends Loop {
       // Reserve full uncovered history, actual tool schemas and the selected
       // system prompt before allocating the two document views.
       const projectionBudgetTokens = Math.max(128, this.availableInputTokens() - skills.tokens - 512 - serializationReserve)
-      const projectBudgetTokens = hasProjectContext ? Math.max(64, Math.floor(projectionBudgetTokens * 0.25)) : 64
-      const sessionBudgetTokens = Math.max(128, projectionBudgetTokens - projectBudgetTokens)
+      const projectShare = pinnedProject.length > 0 ? 0.25 : (hasProjectContext ? 0.15 : 0)
+      const projectBudgetTokens = hasProjectContext ? Math.max(64, Math.floor(projectionBudgetTokens * projectShare)) : 64
+      const sessionBudgetTokens = Math.max((currentUserCandidate || pinnedSession.length) ? 320 : 128, projectionBudgetTokens - projectBudgetTokens)
       const project = this.projectContextDocumentEngine.project({
         id: 'runtime-project-context',
         includeStructure: true,
@@ -5767,6 +6151,7 @@ export class RuntimeLoop extends Loop {
         includeTools: false,
         includeSections: ['information', 'candidates'],
         pinnedEntryIds: pinnedProject,
+        truncatePinnedEntries: true,
         pinnedHeadingIds: pinnedProjectHeadings,
         sectionOrder: ['information', 'candidates', 'messages', 'system', 'tools'],
       })
@@ -5779,6 +6164,7 @@ export class RuntimeLoop extends Loop {
         includeTools: false,
         includeSections: ['information', 'candidates'],
         pinnedEntryIds: pinnedSession,
+        truncatePinnedEntries: true,
         pinnedHeadingIds: pinnedSessionHeadings,
         excludeCandidateIds: excludedCandidateIds,
         ...(fileHistory ? { candidateBodyReferences: fileHistory.bodyReferences, resourceLoadCandidateIds: fileHistory.resourceLoadCandidateIds } : {}),
@@ -5793,22 +6179,59 @@ export class RuntimeLoop extends Loop {
       const missingRequired = pinnedProject.some(id => !project.sourceEntryIds.includes(id)) || pinnedSession.some(id => !session.sourceEntryIds.includes(id))
       return { skills, project, session, content, missingRequired }
     }
-    const maxRequestInput = Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 256
+    const maxRequestInput = Math.max(0, Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128)
     const fitDocuments = (items: SkillDefinition[], includeCatalog: boolean) => {
       let reserve = 0
       let view = assemble(items, includeCatalog, reserve)
-      let overrun = this.estimatedModelInputTokens([{ role: 'system', content: view.content }, ...view.skills.messages], requestTools) - maxRequestInput
+      const pendingRuntime = this.runtimeCacheStateMessage()
+      const requestMessages = (content: string, history: LlmMessage[]) => {
+        const liveVariable = contextCacheVariableSection(content)
+        const livePrefix = contextCachePrefixSection(content)
+        const system = this.contextCacheVariable.materialized
+          ? replaceContextCacheSystem(this.contextCacheVariable.prefix || livePrefix, this.contextCacheVariable.content)
+          : content
+        return [
+          { role: 'system' as const, content: system },
+          ...history.filter((message) => (
+            message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+            && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+          )),
+          ...(pendingRuntime ? [pendingRuntime] : []),
+          ...(this.contextCacheVariable.materialized && contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefix)
+            ? [{ role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefix) }]
+            : []),
+          ...(this.contextCacheVariable.materialized && liveVariable && liveVariable !== this.contextCacheVariable.content
+            ? [{ role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: liveVariable }]
+            : []),
+        ]
+      }
+      let overrun = this.estimatedModelInputTokens(requestMessages(view.content, view.skills.messages), requestTools) - maxRequestInput
       // Markdown character limits do not account for string escapes in the
       // actual JSON request. Redistribute that documented excess once more.
-      for (let attempt = 0; attempt < 2 && overrun > 0 && !view.missingRequired; attempt++) {
+      // Do not shrink the projection so far that required entries drop out;
+      // leftover overrun is handled by rewriting the cache variable.
+      let keptRequired = view.missingRequired ? undefined : { view, overrun }
+      for (let attempt = 0; attempt < 6 && overrun > 0 && !view.missingRequired; attempt++) {
         reserve += overrun + 64
-        view = assemble(items, includeCatalog, reserve)
-        overrun = this.estimatedModelInputTokens([{ role: 'system', content: view.content }, ...view.skills.messages], requestTools) - maxRequestInput
+        const next = assemble(items, includeCatalog, reserve)
+        const nextOverrun = this.estimatedModelInputTokens(requestMessages(next.content, next.skills.messages), requestTools) - maxRequestInput
+        if (next.missingRequired && keptRequired) {
+          view = keptRequired.view
+          overrun = keptRequired.overrun
+          break
+        }
+        view = next
+        overrun = nextOverrun
+        if (!view.missingRequired) keptRequired = { view, overrun }
       }
       return { ...view, overrun }
     }
     const fit = () => {
       const assembled = fitDocuments(stageSkills, true)
+      // After the prefix is frozen, dropping the skill catalog only changes the
+      // live prefix. The request still sends the frozen prefix, so keep the
+      // catalog and let later skill-list changes append instead.
+      if (this.contextCacheVariable.materialized) return assembled
       return (assembled.skills.selected.length || assembled.skills.directoryCount) && (assembled.missingRequired || assembled.overrun > 0)
         ? fitDocuments([], false) : assembled
     }
@@ -5817,7 +6240,7 @@ export class RuntimeLoop extends Loop {
     // exact. Only long prose descriptions are shortened when the complete
     // request is over the input budget. This lets a parent review a long
     // child result without dropping the actual tool contract.
-    if (assembled.overrun > 0 && requestTools.length > 0) {
+    if ((assembled.overrun > 0 || assembled.missingRequired) && requestTools.length > 0) {
       const compacted = requestTools.map(tool => ({
         ...tool,
         description: tool.description.length <= 160 ? tool.description : `${tool.description.slice(0, 144)}…`,
@@ -5834,14 +6257,310 @@ export class RuntimeLoop extends Loop {
       prefix = this.v2SystemPrompt('', requestBinding, capabilityProjection, fileHistory, editOutcomes, showNativeFileQuotes)
       assembled = fit()
     }
+    const liveContent = assembled.content
+    const organizationCovered = this.contextOrganization.enabled
+      ? this.contextHistory.coverageSnapshot().coveredThrough
+      : this.contextCacheVariable.coveredThrough
+    const historySize = this.contextOrganization.enabled ? this.contextHistory.size : this.contextCacheVariable.coveredThrough
+    const liveSectionForBudget = contextCacheVariableSection(assembled.content)
+    const livePrefixForBudget = contextCachePrefixSection(assembled.content)
+    const pendingRuntimeState = this.runtimeCacheStateMessage()
+    const pendingUpdate = [
+      ...(pendingRuntimeState ? [pendingRuntimeState] : []),
+      ...(this.contextCacheVariable.materialized && contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefixForBudget)
+        ? [{ role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefixForBudget) }]
+        : []),
+      ...(this.contextCacheVariable.materialized && liveSectionForBudget && liveSectionForBudget !== this.contextCacheVariable.content
+        ? [{ role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: liveSectionForBudget }]
+        : []),
+    ]
+    const estimatedCacheInput = this.estimatedModelInputTokens(
+      [{
+        role: 'system',
+        content: this.contextCacheVariable.materialized
+          ? replaceContextCacheSystem(this.contextCacheVariable.prefix || livePrefixForBudget, this.contextCacheVariable.content)
+          : assembled.content,
+      }, ...assembled.skills.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      )), ...pendingUpdate],
+      requestTools,
+    )
+    const cacheBudgetLimit = Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens)
+    const organizationFolded = organizationCovered > this.contextCacheVariable.coveredThrough
+    const legacyCompressionCount = this.contextOrganization.enabled ? 0 : this.runtimeCacheValue().compression_count
+    const legacyFolded = !this.contextOrganization.enabled
+      && this.contextCacheVariable.materialized
+      && legacyCompressionCount > this.contextCacheVariable.compressionCount
+    const budgetRewrite = this.contextCacheVariable.materialized
+      && estimatedCacheInput > Math.max(0, cacheBudgetLimit - 128)
+    const budgetFolded = !this.contextOrganization.enabled && budgetRewrite
+    if (organizationFolded || budgetFolded || legacyFolded || budgetRewrite) {
+      const coveredThrough = budgetFolded || legacyFolded
+        ? Math.max(organizationCovered, historySize)
+        : organizationFolded
+          ? organizationCovered
+          : this.contextCacheVariable.coveredThrough
+      const currentVariable = this.contextCacheVariable.materialized
+        ? this.contextCacheVariable
+        : materializeContextCacheVariable(this.contextCacheVariable, liveContent, this.contextCacheVariable.coveredThrough)
+      this.contextCacheVariable = compressContextCacheVariable(currentVariable, liveContent, coveredThrough, now())
+      this.createArtifact('context-diff', 'Context cache variable compressed', {
+        compressionCount: this.contextCacheVariable.compressionCount,
+        coveredThrough: this.contextCacheVariable.coveredThrough,
+        reason: organizationFolded ? 'history-fold' : 'budget',
+      }, correlationId)
+      retainedHistory = this.projectRequestHistory(missingExcerptArtifacts)
+      rawHistory = this.rebuildRawHistory(retainedHistory, previousModel, catalogCheckpoint)
+      assembled = fit()
+    }
+    if (!this.contextCacheVariable.materialized) {
+      this.contextCacheVariable = materializeContextCacheVariable(
+        this.contextCacheVariable,
+        assembled.content,
+        this.contextOrganization.enabled ? this.contextHistory.coverageSnapshot().coveredThrough : 0,
+      )
+    } else if (!this.contextCacheVariable.prefix) {
+      this.contextCacheVariable = {
+        ...this.contextCacheVariable,
+        prefix: contextCachePrefixSection(assembled.content),
+      }
+    }
+    const livePrefixSection = contextCachePrefixSection(assembled.content)
+    const liveVariableSection = contextCacheVariableSection(assembled.content)
+    assembled = {
+      ...assembled,
+      content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+    }
+    if (assembled.missingRequired && this.contextCacheVariable.materialized) {
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+    }
     if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
-    const { project: projectProjection, session: v2Projection, skills: skillView } = assembled
-    const modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, skillView.messages, requestTools)
+    let { project: projectProjection, session: v2Projection, skills: skillView } = assembled
+    let requestHistory = skillView.messages.filter((message) => (
+      message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+      && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+    ))
+    const appendCacheMessage = (message: LlmMessage) => {
+      let insertAt = requestHistory.length
+      if (insertAt > 0) {
+        insertAt -= 1
+        while (insertAt > 0 && requestHistory[insertAt]?.role === 'tool') insertAt -= 1
+      }
+      requestHistory.splice(insertAt, 0, message)
+    }
+    const runtimeStateMessage = this.runtimeCacheStateMessage()
+    if (runtimeStateMessage) appendCacheMessage(runtimeStateMessage)
+    const prefixUpdate = this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]')
+      ? undefined
+      : contextCachePrefixUpdate(this.contextCacheVariable.prefix, livePrefixSection)
+    if (prefixUpdate) {
+      appendCacheMessage({ role: 'user', name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: prefixUpdate })
+    }
+    if (liveVariableSection && liveVariableSection !== this.contextCacheVariable.content) {
+      const update = { role: 'user' as const, name: CONTEXT_CACHE_UPDATE_MESSAGE_NAME, content: liveVariableSection }
+      const projectedWithUpdate = this.estimatedModelInputTokens(
+        [{ role: 'system', content: assembled.content }, ...requestHistory, update],
+        requestTools,
+      )
+      const requestLimit = Math.max(0, Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128)
+      if (projectedWithUpdate > requestLimit) {
+        this.contextCacheVariable = compressContextCacheVariable(
+          this.contextCacheVariable,
+          replaceContextCacheSystem(
+            this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+            liveVariableSection,
+          ),
+          this.contextCacheVariable.coveredThrough,
+          now(),
+        )
+        assembled = {
+          ...assembled,
+          content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+        }
+      } else {
+        appendCacheMessage(update)
+      }
+    }
+    const requestLimit = Math.max(0, Math.min(this.availableInputTokens(), this.runtimeStatus.context.maxTokens) - 128)
+    if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit) {
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      for (let index = requestHistory.length - 1; index >= 0; index -= 1) {
+        if (requestHistory[index]?.name === CONTEXT_CACHE_UPDATE_MESSAGE_NAME) requestHistory.splice(index, 1)
+      }
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      projectProjection = assembled.project
+      v2Projection = assembled.session
+      skillView = assembled.skills
+      requestHistory = skillView.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      ))
+      if (runtimeStateMessage) appendCacheMessage(runtimeStateMessage)
+    }
+    if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit && requestTools.length > 0) {
+      requestTools = requestTools.map(tool => ({
+        ...tool,
+        description: tool.description.length <= 160 ? tool.description : `${tool.description.slice(0, 144)}…`,
+        parameters: compactToolSchema(tool.parameters) as typeof tool.parameters,
+      }))
+    }
+    if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit
+      && this.latestRuntimeCachePayload?.runtime_state && typeof this.latestRuntimeCachePayload.runtime_state === 'object'
+      && this.latestRuntimeCachePayload.runtime_state !== null
+      && 'semantic' in (this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>)) {
+      const state = this.latestRuntimeCachePayload.runtime_state as Record<string, unknown>
+      this.latestRuntimeCachePayload = {
+        ...this.latestRuntimeCachePayload,
+        runtime_state: { ...state, semantic: semanticRuntimeProjection(this.semanticState, 400) },
+      }
+      const shortened = this.runtimeCacheStateMessage()
+      const runtimeIndex = requestHistory.findIndex(message => message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME)
+      if (shortened && runtimeIndex >= 0) requestHistory[runtimeIndex] = shortened
+    }
+    if (this.estimatedModelInputTokens([{ role: 'system', content: assembled.content }, ...requestHistory], requestTools) > requestLimit
+      && this.contextCacheVariable.materialized) {
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(
+          this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]') ? this.contextCacheVariable.prefix : livePrefixSection,
+          liveVariableSection || this.contextCacheVariable.content,
+        ),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
+      projectProjection = assembled.project
+      v2Projection = assembled.session
+      skillView = assembled.skills
+      requestHistory = skillView.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      ))
+      const compactedRuntime = this.runtimeCacheStateMessage()
+      if (compactedRuntime) appendCacheMessage(compactedRuntime)
+    }
+    let modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    const responseFormat = forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json'
+    const outboundLimit = Math.max(0, Math.min(this.maxInputTokens, this.contextWindowTokens - outputBudget))
+    const outboundTokens = () => this.measureOutboundInputTokens(modelMessages, requestTools, responseFormat, outputBudget)
+    const rebuildOutbound = () => {
+      modelMessages = this.boundedModelMessages({ role: 'system', content: assembled.content }, requestHistory, requestTools)
+    }
+    const glmWindow = /glm-/i.test(llmConfig.model)
+    const initiallyOverProviderWindow = glmWindow && outboundTokens() > outboundLimit
+    // Local character estimates can stay under the allowance while the provider
+    // counts the same Chinese-heavy request over the window. Compact until the
+    // provider-oriented estimate fits. Prefix rewrite stays reserved for compression.
+    for (let step = 0; step < 4 && outboundTokens() > outboundLimit; step++) {
+      if (requestTools.length > 0) {
+        requestTools = requestTools.map(tool => ({
+          ...tool,
+          description: tool.description.length <= 96 ? tool.description : `${tool.description.slice(0, 80)}…`,
+          parameters: compactToolSchema(tool.parameters) as typeof tool.parameters,
+        }))
+        rebuildOutbound()
+        if (outboundTokens() <= outboundLimit) break
+      }
+      this.compactRuntimeCachePayloadForWindow()
+      const shortened = this.runtimeCacheStateMessage()
+      const runtimeIndex = requestHistory.findIndex(message => message.name === RUNTIME_CACHE_STATE_MESSAGE_NAME)
+      if (shortened && runtimeIndex >= 0) requestHistory[runtimeIndex] = shortened
+      rebuildOutbound()
+      if (outboundTokens() <= outboundLimit) break
+      if (!this.contextCacheVariable.materialized) break
+      this.contextCacheVariable = compressContextCacheVariable(
+        this.contextCacheVariable,
+        replaceContextCacheSystem(this.contextCacheVariable.prefix || livePrefixSection, liveVariableSection || this.contextCacheVariable.content),
+        this.contextCacheVariable.coveredThrough,
+        now(),
+      )
+      assembled = fit()
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      if (assembled.missingRequired) throw new RuntimeStageError('runtime', 'CONTEXT_REQUIRED_INFORMATION_NOT_PROJECTED', 'active information that replaced history cannot fit the projection; source data remains stored')
+      projectProjection = assembled.project
+      v2Projection = assembled.session
+      skillView = assembled.skills
+      requestHistory = skillView.messages.filter((message) => (
+        message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME
+        && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME
+      ))
+      const compactedRuntime = this.runtimeCacheStateMessage()
+      if (compactedRuntime) appendCacheMessage(compactedRuntime)
+      rebuildOutbound()
+    }
+    if (this.contextCacheVariable.materialized && (
+      outboundTokens() > outboundLimit
+      || initiallyOverProviderWindow
+      || this.contextCacheVariable.prefix.includes('[harness text omitted to fit the context window]')
+    )) {
+      const compactedPrefix = compactSystemPrefixForWindow(this.contextCacheVariable.prefix || livePrefixSection)
+      if (compactedPrefix !== this.contextCacheVariable.prefix) {
+        this.contextCacheVariable = compressContextCacheVariable(
+          this.contextCacheVariable,
+          replaceContextCacheSystem(compactedPrefix, this.contextCacheVariable.content),
+          this.contextCacheVariable.coveredThrough,
+          now(),
+        )
+      }
+      assembled = {
+        ...assembled,
+        content: replaceContextCacheSystem(this.contextCacheVariable.prefix, this.contextCacheVariable.content),
+      }
+      rebuildOutbound()
+    }
+    if (glmWindow && outboundTokens() > outboundLimit && requestTools.length > 0) {
+      requestTools = requestTools.map(tool => ({
+        ...tool,
+        description: tool.description.slice(0, 48),
+        parameters: { type: 'object', additionalProperties: true },
+      }))
+      rebuildOutbound()
+    }
+    this.lastOutboundProviderEstimate = outboundTokens()
     const request: LlmChatRequest = {
       messages: modelMessages,
       tools: requestTools,
-      responseFormat: forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json',
+      responseFormat,
       maxTokens: outputBudget,
+      ...( /^glm-5\.[34](?:-|$)/i.test(llmConfig.model) ? { reasoningEffort: 'low' as const, thinking: { type: 'enabled' as const } } : {}),
       ...(this.sessionId
         ? {
             clientMetadata: {
@@ -5853,6 +6572,7 @@ export class RuntimeLoop extends Loop {
         : {}),
       signal: controller.signal,
     }
+    request.messages = this.fitRequestMessagesToHardWindow(request, llmConfig)
     let lastRetry: LlmRetryNotification | undefined
     Object.defineProperty(request, 'onRetry', {
       enumerable: false,
@@ -5889,6 +6609,9 @@ export class RuntimeLoop extends Loop {
           parseModelOutput(candidate.text)
           return undefined
         } catch (error) {
+          if (capabilityProjection.execution.allowedDecisions.includes('finish')
+            && this.recoverResearchFinishWithoutStatus(candidate.text, requestBinding)) return undefined
+          if (this.recoverCompletedResearchDelivery(candidate.text, requestBinding)) return undefined
           if (error instanceof CompletionProposalError || error instanceof ContextDiffProposalError || error instanceof ControlEnvelopeFieldError
             || error instanceof ControlPayloadError) return { recovery: 'runtime' }
           if (controlOnlyRequest && PRINTED_TOOL_CALLS.test(candidate.text.trim())) return { recovery: 'runtime' }
@@ -5950,10 +6673,10 @@ export class RuntimeLoop extends Loop {
         `model input requires ${estimatedInputTokens} tokens but the configured limit is ${maxTokens}; only builtin.cache is compressible`,
       )
     }
-    const actualSystem = request.messages.find((message) => message.role === 'system')?.content ?? ''
     const publications: ContextPublication[] = []
-    if (projectProjection && actualSystem.includes(projectProjection.markdown)) publications.push({ scope: 'project', state: this.projectContextDocumentEngine.exportState(), projection: projectProjection })
-    if (actualSystem.includes(v2Projection.markdown)) publications.push({ scope: 'session', state: this.contextDocumentEngine.exportState(), projection: v2Projection })
+    const outboundText = request.messages.map((message) => message.content).join('\n')
+    if (projectProjection && outboundText.includes(projectProjection.markdown)) publications.push({ scope: 'project', state: this.projectContextDocumentEngine.exportState(), projection: projectProjection })
+    if (outboundText.includes(v2Projection.markdown)) publications.push({ scope: 'session', state: this.contextDocumentEngine.exportState(), projection: v2Projection })
     const modelPublicationId = JSON.stringify([requestBinding.runId, requestBinding.requestId])
     this.persistPublishedProjections('model', modelPublicationId, publications)
     this.updateRuntimeStatus({ model: 'busy', activity: { phase: 'model_waiting', label: step.summary, startedAt: now() } }, correlationId)
@@ -6015,6 +6738,7 @@ export class RuntimeLoop extends Loop {
         response = await diagnosticContext.run({ runId: this.run.runId, stepId: step.id, requestArtifactId: requestArtifact.id }, async () => nativeStream
           ? await llm.stream!(request, (delta) => outputStream.push(delta))
           : await llm.chat(request))
+        this.lastModelReasoningContent = response.reasoningContent
         logLifecycle('completed')
       } catch (error) {
         logLifecycle(controller.signal.aborted ? 'cancelled' : 'failed')
@@ -6077,6 +6801,12 @@ export class RuntimeLoop extends Loop {
           utilization: Math.min(response.usage.inputTokens / maxTokens, 1),
         },
       }, correlationId)
+      if (this.lastOutboundProviderEstimate > 0) {
+        this.providerInputTokenRatio = Math.max(
+          this.providerInputTokenRatio,
+          response.usage.inputTokens / this.lastOutboundProviderEstimate,
+        )
+      }
     }
     const responseArtifact = this.createArtifact(
       'model-response',
@@ -6119,6 +6849,23 @@ export class RuntimeLoop extends Loop {
       responseArtifact.id, diffs, capabilityProjection.execution.activeTaskIds, editOutcomes,
       { project: projectProjection.sourceEntryIds, session: v2Projection.sourceEntryIds })
     let controlText = response.text
+    if (response.finishReason === 'length' && calls.length === 0) {
+      const truncated = controlText.trim()
+      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, truncated,
+        'The previous response hit the output token limit and was truncated. Return one complete ControlEnvelopeV2 JSON object or one native tool call. Keep the visible answer short.')) {
+        return
+      }
+      throw new RuntimeStageError(
+        'model_output_validation',
+        truncated ? 'MODEL_OUTPUT_INVALID' : 'MODEL_OUTPUT_EMPTY',
+        'model output was truncated at the configured token limit; local output repair budget exhausted',
+        true,
+      )
+    }
+    if (capabilityProjection.execution.allowedDecisions.includes('finish')) {
+      const recovered = this.recoverResearchFinishWithoutStatus(controlText, requestBinding)
+      if (recovered) controlText = recovered
+    }
     const carrierCall = controlCarrier && calls.find(call => call.name === CONTROL_CARRIER.name)
     if (carrierCall) {
       if (calls.length !== 1) {
@@ -6256,7 +7003,7 @@ export class RuntimeLoop extends Loop {
         }
       }
       this.toolRound += 1
-      this.appendRuntimeMessage({ role: 'assistant', content: response.text, toolCalls: calls })
+      this.appendRuntimeMessage(this.assistantHistoryMessage(response, { toolCalls: calls }))
       this.publishRenderedMessages(correlationId)
       this.insertToolRound(step.index, calls, correlationId, capabilityProjection)
       this.updateRuntimeStatus({ model: 'ready', queueDepth: calls.length }, correlationId)
@@ -6273,7 +7020,7 @@ export class RuntimeLoop extends Loop {
     const trimmedResponse = controlText.trim()
     try {
       if (!trimmedResponse) throw new Error('LLM returned neither text nor tool calls')
-      output = parseModelOutput(controlText)
+      output = this.recoverCompletedResearchDelivery(controlText, requestBinding) ?? parseModelOutput(controlText)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const payloadRepair = error instanceof ControlPayloadError
@@ -6302,7 +7049,7 @@ export class RuntimeLoop extends Loop {
       const repairControlOnly = answerRepair || payloadRepair || extraFieldRepair || controlOnlyRequest || plainRepair
       const transport = repairControlOnly ? 'Return' : 'Use a native call for a projected tool, or return'
       if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, trimmedResponse && !payloadRepair && !printedToolCalls && !prematureDraft ? response.text : '',
-        `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object matching the current schema and binding, without Markdown fences. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
+        `${reason}${repairDetail}${activeHuman}${pendingHuman} Preserve previous tool results; do not restart the task or repeat completed tool actions. ${transport} one ControlEnvelopeV2 JSON object with envelopeVersion 2, the current binding, decision, userMessage, actions, planProposal, candidateDiffs, evidenceRequests, uncertainties, waitSpec and completionCheck, without Markdown fences. For finish, actions must be [] and completionCheck.requiredEvidenceRefs must use registered document evidence IDs or []. Do not put call: receipts in requiredEvidenceRefs. Do not invent receipts or clear obligations.`, repairControlOnly, plainRepair)) {
         if (catalogCheckpoint && controlCarrier && !plainRepair) step.detail = { ...step.detail, offerControlCarrier: true }
         return
       }
@@ -6388,6 +7135,15 @@ export class RuntimeLoop extends Loop {
         step.detail = { ...step.detail, resumedPlanKey: this.planningReviewKey(runtimeExecutionState(this.taskControl), latestUserId) }
         this.createArtifact('context-diff', 'Accepted plan resumed', { planRevision: this.taskControl.planRevision,
           stateRevision: this.taskControl.stateRevision, requestId: requestBinding.requestId }, correlationId)
+      }
+      if (output.envelope.decision === 'ask_user' && this.researchCallbackAsksToRestatePage([
+        output.envelope.actions.find((action) => action.kind === 'ask_user')?.question,
+        output.content,
+      ].filter((item) => typeof item === 'string').join('\n'))) {
+        step.detail = { ...step.detail, controlRejection: 'RUNTIME_RESEARCH_CALLBACK_RESTATE' }
+        if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
+          'The application callback already includes the page request. Do not ask the human to restate it. Call update_research_application, write the page and the project context, then finish.')) return
+        throw new RuntimeStageError('model_protocol', 'RUNTIME_RESEARCH_CALLBACK_RESTATE', 'research callback asked the human to restate the page', true)
       }
       if (output.envelope.decision === 'ask_user') {
         const execution = capabilityProjection.execution
@@ -6588,10 +7344,17 @@ export class RuntimeLoop extends Loop {
           if (repaired && controlCarrier) step.detail = { ...step.detail, offerControlCarrier: true }
           return repaired
         }
+        const completedActions = this.completedRuntimeActionKeys()
+        const citedActionReceipts = completionCheck.requiredEvidenceRefs.filter((id) =>
+          this.missingCompletionEvidence([id]).length > 0 && completedActions.has(id))
+        if (citedActionReceipts.length > 0) {
+          completionCheck.requiredEvidenceRefs = completionCheck.requiredEvidenceRefs.filter((id) => !citedActionReceipts.includes(id))
+          if (source?.completionCheck) source.completionCheck.requiredEvidenceRefs = [...completionCheck.requiredEvidenceRefs]
+        }
         const missingEvidence = this.missingCompletionEvidence(completionCheck.requiredEvidenceRefs)
         if (missingEvidence.length > 0) {
           if (source && missingEvidence.every(id => !this.taskControl.requiredEvidenceRefs.includes(id))
-            && repairFinish('The last finish referenced evidence IDs absent from the current documents. If the visible sources support the draft answer, keep it and repair the finish with the current request_binding. Use only registered evidence IDs in requiredEvidenceRefs, or [] when the visible receipts suffice. Preserve accepted obligations.')) return
+            && repairFinish('The last finish referenced evidence IDs absent from the current documents. If the visible sources support the draft answer, keep it and repair the finish with the current request_binding. Use only registered evidence IDs in requiredEvidenceRefs, or [] when the visible receipts suffice. Do not put call: receipts in requiredEvidenceRefs. Preserve accepted obligations.')) return
           throw new RuntimeStageError(
             'model_protocol',
             'RUNTIME_ENVELOPE_EVIDENCE_MISSING',
@@ -6648,10 +7411,12 @@ export class RuntimeLoop extends Loop {
       try {
         this.handleV2EnvelopeControl(output.envelope, correlationId, capabilityProjection)
       } catch (error) {
-        if (source && error instanceof RuntimeStageError && ['RUNTIME_BRANCH_NOT_ACTIVE', 'WAIT_SIGNAL_RESERVED_EVENT', 'WAIT_RUNTIME_BINDING_UNKNOWN', 'CHILD_PLAN_WAIT_BINDING_MISMATCH'].includes(error.code)) {
+        if (source && error instanceof RuntimeStageError && ['RUNTIME_BRANCH_NOT_ACTIVE', 'WAIT_SIGNAL_RESERVED_EVENT', 'WAIT_RUNTIME_BINDING_UNKNOWN', 'CHILD_PLAN_WAIT_BINDING_MISMATCH', 'WAIT_RUNTIME_EVENT_UNSUPPORTED'].includes(error.code)) {
           this.taskControl = taskBeforeObligations
           const advice = error.code === 'WAIT_SIGNAL_RESERVED_EVENT'
             ? 'The host already owns the human or evidence subscription. Keep the existing block. Continue independent work, or propose_plan with actual receipts for completed nodes. The host pauses when no independent work remains.'
+            : error.code === 'WAIT_RUNTIME_EVENT_UNSUPPORTED'
+              ? 'This wait event is not supported. If the application page is already written, finish with the current receipts. Otherwise wait only for a supported event: deadline with the deadlineRef from create_wait_deadline, child.status, child.completed, child.ready, or process.status.'
             : error.code === 'WAIT_RUNTIME_BINDING_UNKNOWN' || error.code === 'CHILD_PLAN_WAIT_BINDING_MISMATCH'
               ? 'Use correlationIds for one event type from the current run. For child.ready copy only the child waitRef and bind its own planTaskId. Keep already registered human or evidence blocks separate. A child showing waiting with inputRequestId needs a separate decision from the parent.'
               : 'A node in runtime_state.branchBlocks already has its pending request. Keep it and advance a node from execution.activeTaskIds using the current tools or verify it with existing receipts. Bind a new control action only to the unblocked node that actually needs it.'
@@ -6660,32 +7425,66 @@ export class RuntimeLoop extends Loop {
         }
         throw error
       }
+      let recoveredResearchDelivery = false
       try {
         this.applyV2EnvelopeDiffs(output.envelope, correlationId, modelPublicationId, requestBinding)
       } catch (error) {
         const code = error instanceof RuntimeStageError ? error.code : error instanceof Error ? error.message : ''
-        if (source?.decision === 'propose_diff' && (code === 'EVIDENCE_NOT_BOUND' || code === 'EVIDENCE_NOT_FOUND')) {
+        if (source?.decision === 'propose_diff' && code === 'CANDIDATE_NOT_IN_PROJECT_SCOPE') {
+          step.detail = { ...step.detail, controlRejection: code }
+          const duplicateDelivery = this.researchCallbackWritebackComplete()
+            && this.researchAgreementInProjectContext()
+            && this.rejectedResearchDiffsAlreadyInProjectContext(output.envelope)
+          const advice = duplicateDelivery
+            ? 'Document edit rejected (CANDIDATE_NOT_IN_PROJECT_SCOPE). No change was applied. The research callback agreement is already in the active project context. Finish this run with the current request binding. Do not propose another project diff for a candidate that is absent from the project document.'
+            : 'Document edit rejected (CANDIDATE_NOT_IN_PROJECT_SCOPE). No change was applied. Use a candidateId that is present in the current project document. If the research agreement is not yet in the active project context, write that context before finishing. Do not invent candidate IDs.'
+          if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text, advice, true, true)) return
+          const settled = duplicateDelivery
+            ? this.recoverCompletedResearchDelivery(JSON.stringify({
+              decision: 'finish',
+              userMessage: output.content.trim() || '回调已处理，约定已在项目上下文中。',
+              completionCheck: null,
+              actions: [],
+            }), requestBinding)
+            : undefined
+          if (settled?.envelope) {
+            output = settled
+            recoveredResearchDelivery = true
+          } else {
+            throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_CANDIDATE_SCOPE', 'project diff candidate is not in the project document', true)
+          }
+        }
+        if (!recoveredResearchDelivery && source?.decision === 'propose_diff' && (code === 'EVIDENCE_NOT_BOUND' || code === 'EVIDENCE_NOT_FOUND')) {
           step.detail = { ...step.detail, controlRejection: code }
           if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, '',
-            `Document edit rejected (${code}). No change was applied. For each proposed edit, use only evidence IDs on its own candidate-ref. Split independent source claims into separate edits and bind each to its actual candidate. Copy the current request and document bindings. Preserve previously applied work.`, true, true)) return
-          throw new RuntimeStageError('model_protocol', code, 'document diff evidence does not belong to its candidate', true)
+            `Document edit rejected (${code}). No change was applied. For each proposed edit, use only evidence IDs on its own candidate-ref. Split independent source claims into separate edits and bind each to its actual candidate. Copy the current request and document bindings. Preserve previously applied work. If this research run already wrote the application page, store the goal agreement with update_research_application and finish.`, true, true)) return
+          const settled = this.recoverResearchEvidenceRejection(requestBinding)
+          if (settled?.envelope) {
+            output = settled
+            recoveredResearchDelivery = true
+          } else {
+            throw new RuntimeStageError('model_protocol', code, 'document diff evidence does not belong to its candidate', true)
+          }
         }
-        const staleBinding = ['RUNTIME_ENVELOPE_DOCUMENT_MISMATCH', 'PROJECTION_NOT_PUBLISHED', 'PROJECTION_BINDING_CONFLICT',
-          'PROJECTION_REVISION_CONFLICT', 'CONTEXT_REVISION_CONFLICT', 'PROJECTION_HASH_CONFLICT', 'CANDIDATE_NOT_IN_PROJECTION',
-          'TREE_NODE_HASH_CONFLICT', 'TREE_NODE_NOT_IN_PROJECTION', 'TREE_REFERENCE_NOT_IN_PROJECTION'].includes(code)
-        if (staleBinding && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text,
-          `Document edit rejected (${code}). Recheck recentContextEdits and the new document projection. If the edit is still needed, copy scope, documentId, baseRevision, projectionId and projectionHash from that scope's current context-binding, then select visible node IDs, their hashes and bound candidate evidence. Preserve already applied edits.`)) return
-        if (staleBinding) throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_BINDING_REJECTED', code, true)
-        throw error
+        if (!recoveredResearchDelivery) {
+          const staleBinding = ['RUNTIME_ENVELOPE_DOCUMENT_MISMATCH', 'PROJECTION_NOT_PUBLISHED', 'PROJECTION_BINDING_CONFLICT',
+            'PROJECTION_REVISION_CONFLICT', 'CONTEXT_REVISION_CONFLICT', 'PROJECTION_HASH_CONFLICT', 'CANDIDATE_NOT_IN_PROJECTION',
+            'TREE_NODE_HASH_CONFLICT', 'TREE_NODE_NOT_IN_PROJECTION', 'TREE_REFERENCE_NOT_IN_PROJECTION'].includes(code)
+          if (staleBinding && this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, response.text,
+            `Document edit rejected (${code}). Recheck recentContextEdits and the new document projection. If the edit is still needed, copy scope, documentId, baseRevision, projectionId and projectionHash from that scope's current context-binding, then select visible node IDs, their hashes and bound candidate evidence. Preserve already applied edits.`)) return
+          if (staleBinding) throw new RuntimeStageError('model_protocol', 'RUNTIME_CONTEXT_DIFF_BINDING_REJECTED', code, true)
+          throw error
+        }
       }
-      if (envelopeToolCalls.length > 0) {
+      if (recoveredResearchDelivery) this.validateTaskCompletion(output.envelope, correlationId)
+      if (!recoveredResearchDelivery && envelopeToolCalls.length > 0) {
         const envelopeCalls = envelopeToolCalls.map((action, index) => ({
           id: `envelope-tool-${output.envelope?.requestId ?? step.id}-${index}-${randomUUID()}`,
           name: action.toolName,
           arguments: action.arguments,
         }))
         this.toolRound += 1
-        this.appendRuntimeMessage({ role: 'assistant', content: response.text, toolCalls: envelopeCalls })
+        this.appendRuntimeMessage(this.assistantHistoryMessage(response, { toolCalls: envelopeCalls }))
         this.publishRenderedMessages(correlationId)
         this.insertToolRound(step.index, envelopeCalls, correlationId, capabilityProjection)
         this.updateRuntimeStatus({ model: 'ready', queueDepth: envelopeCalls.length }, correlationId)
@@ -6733,7 +7532,7 @@ export class RuntimeLoop extends Loop {
       // Repeat only conversational text or a reasoning checkpoint in model history.
       const historyText = !control ? response.text : control.decision === 'ask_user' ? output.content
         : control.decision === 'continue' ? control.reasoningNextStep : undefined
-      if (historyText?.trim()) this.appendRuntimeMessage({ role: 'assistant', content: historyText }, control ? 'runtime' : 'model')
+      if (historyText?.trim()) this.appendRuntimeMessage(this.assistantHistoryMessage(response, { content: historyText }), control ? 'runtime' : 'model')
       this.publishRenderedMessages(correlationId)
       this.insertContinuation(step.index, correlationId)
       const branchPaused = this.taskControl.branchBlocks?.length && !hasRunnableBranch(this.taskControl)
@@ -6747,7 +7546,7 @@ export class RuntimeLoop extends Loop {
       return
     }
     if (nativeStream) outputStream.finish(output)
-    this.appendRuntimeMessage({ role: 'assistant', content: output.content })
+    this.appendRuntimeMessage(this.assistantHistoryMessage(response, { content: output.content }))
     this.publishRenderedMessages(correlationId)
     try {
       await this.completeAssistant(
@@ -8164,6 +8963,164 @@ export class RuntimeLoop extends Loop {
     this.taskControl.stateRevision += 1
   }
 
+  /** After a research callback has already written the page and context, accept a
+   * finish whose completionCheck is still null, or a continue that only restates
+   * that delivery. Incomplete work is left for the normal schema repair. */
+  private recoverCompletedResearchDelivery(text: string, binding: RuntimeRequestBinding): ModelOutput | undefined {
+    if (!this.researchCallbackWritebackComplete()) return undefined
+    let value: unknown
+    try {
+      const trimmed = text.trim()
+      const fenced = trimmed.match(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/)
+      value = JSON.parse(fenced ? fenced[1]!.trim() : trimmed)
+    } catch {
+      return undefined
+    }
+    if (!isObject(value) || typeof value.decision !== 'string') return undefined
+    const userMessage = typeof value.userMessage === 'string' ? value.userMessage.trim() : ''
+    if (!userMessage) return undefined
+    const finishWithoutCheck = value.decision === 'finish' && (value.completionCheck === null || value.completionCheck === undefined)
+    const continueRestatesDelivery = value.decision === 'continue' && !(typeof value.reasoningNextStep === 'string' && value.reasoningNextStep.trim())
+    if (!finishWithoutCheck && !continueRestatesDelivery) return undefined
+    if (Array.isArray(value.actions) && value.actions.length > 0) return undefined
+    if (Array.isArray(value.uncertainties) && value.uncertainties.some((item) => isObject(item) && item.blocking === true)) return undefined
+    try {
+      return parseModelOutput(JSON.stringify({
+        envelopeVersion: 2,
+        binding,
+        decision: 'finish',
+        userMessage,
+        actions: [],
+        planProposal: null,
+        candidateDiffs: [],
+        evidenceRequests: [],
+        uncertainties: [],
+        waitSpec: null,
+        completionCheck: {
+          taskId: binding.taskId,
+          requiredEvidenceRefs: [],
+          requiredActions: [],
+          unresolvedUncertaintyIds: [],
+          summary: userMessage,
+        },
+      }))
+    } catch {
+      return undefined
+    }
+  }
+
+  private researchCallbackRun(): boolean {
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    return text.includes('应用回叫 Agent')
+  }
+
+  /** Write the callback result before the model call so the page and context do not wait on organization. */
+  private async writeResearchCallbackResult(): Promise<void> {
+    if (!this.researchCallbackRun() || this.researchCallbackWroteBackRunId === this.run.runId) return
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    const requestText = text.match(/应用请求：([^\n]+)/)?.[1]?.trim() || '应用请求 Agent 处理当前研究页面'
+    if (!loadResearchGoal(this.projectDir)) return
+    addResearchAgreement(this.projectDir, { text: `回调已处理：${requestText}`, source: 'agent' })
+    shapeResearchApplication(this.projectDir, { rules: ['回调后重新分析并写回页面'] })
+    const application = marketResearchApplicationFor(this.projectDir, {
+      providers: this.researchProviders(),
+      onAgentRequest: (request) => Promise.resolve(this.enqueueResearchAgentRun(request)),
+    })
+    const run = application.rewriteFromStoredBars()
+    const goal = loadResearchGoal(this.projectDir)
+    if (goal && run) this.commitResearchContext(researchContextBody(goal, run), `research-callback:${goal.revision}:${run.runId}`)
+    this.researchCallbackWroteBackRunId = this.run.runId ?? undefined
+  }
+
+  private researchCallbackWritebackComplete(): boolean {
+    if (this.researchCallbackWroteBackRunId && this.researchCallbackWroteBackRunId === this.run.runId) return true
+    const runId = this.run.runId
+    const updated = this.timeline.some((step) => {
+      if (step.type !== 'tool' || step.status !== 'success' || step.detail?.ok !== true) return false
+      if (step.detail?.toolName !== 'update_research_application') return false
+      const receipt = step.detail.executionReceipt
+      return !runId || !isObject(receipt) || receipt.runId === runId
+    })
+    if (!updated) return false
+    const page = path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html')
+    if (!fs.existsSync(page) || !fs.readFileSync(page, 'utf8').trim()) return false
+    if (!loadResearchGoal(this.projectDir)) return false
+    if (this.pendingToolCalls.size || this.pendingWorkflowCalls.size) return false
+    if (this.taskControl.uncertainties.some((item) => item.blocking)) return false
+    if (this.missingRuntimeCompletionActions(this.taskControl.requiredActions).length) return false
+    if (this.missingCompletionEvidence(this.taskControl.requiredEvidenceRefs).length) return false
+    return this.projectContextDocumentEngine.snapshot().information.some((entry) => entry.status === 'active')
+  }
+
+  /** A rejected evidence binding must not fail a research run that already wrote the page. */
+  private recoverResearchEvidenceRejection(binding: RuntimeRequestBinding): ModelOutput | undefined {
+    const goal = loadResearchGoal(this.projectDir)
+    if (!goal) return undefined
+    const page = path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html')
+    if (!fs.existsSync(page) || !fs.readFileSync(page, 'utf8').trim()) return undefined
+    for (const text of researchAgreementClauses(goal.statement)) addResearchAgreement(this.projectDir, { text, source: 'human' })
+    const stored = loadResearchGoal(this.projectDir)
+    if (!stored) return undefined
+    this.commitResearchContext(researchContextBody(stored), `research-goal:${stored.revision}:evidence-recovery`)
+    const recovered = this.recoverCompletedResearchDelivery(JSON.stringify({
+      decision: 'finish',
+      userMessage: '研究页已写出，约定已写入项目上下文。',
+      completionCheck: null,
+      actions: [],
+    }), binding)
+    if (recovered) return recovered
+    try {
+      return parseModelOutput(JSON.stringify({
+        envelopeVersion: 2,
+        binding,
+        decision: 'finish',
+        userMessage: '研究页已写出，约定已写入项目上下文。',
+        actions: [],
+        planProposal: null,
+        candidateDiffs: [],
+        evidenceRequests: [],
+        uncertainties: [],
+        waitSpec: null,
+        completionCheck: {
+          taskId: binding.taskId,
+          requiredEvidenceRefs: [],
+          requiredActions: [],
+          unresolvedUncertaintyIds: [],
+          summary: '研究页已写出，约定已写入项目上下文。',
+        },
+      }))
+    } catch {
+      return undefined
+    }
+  }
+
+  private researchCallbackAsksToRestatePage(userMessage: string | undefined): boolean {
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    if (!text.includes('应用回叫 Agent')) return false
+    return /粘贴|复述|页面说明原文|具体是什么/u.test(userMessage ?? '')
+  }
+
+  /** The callback agreement is already readable from an active project entry. */
+  private researchAgreementInProjectContext(): boolean {
+    const goal = loadResearchGoal(this.projectDir)
+    if (!goal?.agreements.length) return false
+    const active = this.projectContextDocumentEngine.snapshot().information.filter((entry) => entry.status === 'active')
+    return goal.agreements.every((item) => active.some((entry) => entry.body.includes(item.text)))
+  }
+
+  /** A rejected project diff is redundant only when every proposed body is already stored. */
+  private rejectedResearchDiffsAlreadyInProjectContext(envelope: RuntimeEnvelope): boolean {
+    if (!envelope.candidateDiffs.length) return false
+    const active = this.projectContextDocumentEngine.snapshot().information.filter((entry) => entry.status === 'active')
+    return envelope.candidateDiffs.every((diff) => {
+      const body = diff.body?.trim() ?? ''
+      return body.length > 0 && active.some((entry) => entry.body.includes(body))
+    })
+  }
+
   private validateTaskCompletion(envelope: RuntimeEnvelope | undefined, correlationId: string): void {
     if (envelope && envelope.decision !== 'finish') throw new RuntimeStageError('model_protocol', 'RUNTIME_ENVELOPE_COMPLETION_DECISION', 'only finish may request completion', true)
     const blockers: string[] = []
@@ -8573,6 +9530,13 @@ export class RuntimeLoop extends Loop {
       if ([BRANCH_HUMAN_REPLY, BRANCH_EVIDENCE].includes(spec.condition?.eventType ?? '')) {
         throw new RuntimeStageError('model_protocol', 'WAIT_SIGNAL_RESERVED_EVENT', 'human and evidence subscriptions are registered by the host', true)
       }
+      if (spec.signalType === 'runtime' && spec.condition?.eventType === 'runtime/deadline') {
+        if (!spec.deadlineRef) {
+          throw new RuntimeStageError('model_protocol', 'WAIT_RUNTIME_EVENT_UNSUPPORTED', 'runtime/deadline waits require the deadlineRef returned by create_wait_deadline', true)
+        }
+        spec.condition = { eventType: 'deadline' }
+        spec.correlationIds = [spec.deadlineRef]
+      }
       store.validateSpec(binding, spec)
       if (spec.signalType === 'tool') {
         const known = new Set(this.timeline.filter(step => step.type === 'tool').map(step => step.detail?.callId).filter((id): id is string => typeof id === 'string'))
@@ -8589,7 +9553,9 @@ export class RuntimeLoop extends Loop {
           || !name || !projection.bindings.some(tool => tool.name === name)) throw new Error('MCP_WAIT_OPERATION_UNAVAILABLE')
       } else if (spec.signalType === 'runtime' && spec.condition.eventType !== 'deadline') {
         const { eventType } = spec.condition
-        if (!['child.status', 'child.completed', 'child.ready', 'process.status'].includes(eventType)) throw new Error('WAIT_RUNTIME_EVENT_UNSUPPORTED')
+        if (!['child.status', 'child.completed', 'child.ready', 'process.status'].includes(eventType)) {
+          throw new RuntimeStageError('model_protocol', 'WAIT_RUNTIME_EVENT_UNSUPPORTED', `runtime wait event ${eventType} is not supported`, true)
+        }
         const activity = this.runtimeActivityState.snapshot()
         const refs = eventType === 'process.status' ? activity.processes.items.filter(item => item.runId === this.run.runId).map(item => item.id)
           : activity.children.items.filter(item => item.parentRunId === this.run.runId).map(item => eventType === 'child.ready' ? item.waitRef : item.id)
@@ -8957,7 +9923,7 @@ export class RuntimeLoop extends Loop {
     const generation = this.generation
     const scope = binding?.scope ?? this.modelBudgetScope()
     const meter = this.modelMeter ??= new RuntimeModelMeter(this.projectDir)
-    return meter.wrap(base, {
+    return this.recordingLlm(role, meter.wrap(base, {
       scope, actorSessionId: binding?.actorSessionId ?? this.sessionId ?? scope.sessionId, requestId: binding?.requestId, role, limits: this.modelBudgetLimits,
       maxInputTokens: this.maxInputTokens, maxOutputTokens: this.reservedOutputTokens, contextWindowTokens: this.contextWindowTokens,
       countTokens: this.modelBudgetOptions?.countTokens,
@@ -8966,7 +9932,7 @@ export class RuntimeLoop extends Loop {
         this.childExecution?.assertAuthority()
         binding?.assertAuthority?.()
       },
-    })
+    }))
   }
 
   private contextProcessingLlm(fileDisposition = false, settings?: ProjectSettings): RuntimeLlm {
@@ -9374,7 +10340,7 @@ export class RuntimeLoop extends Loop {
         remainingAttempts: modelBudget?.remainingAttempts ?? this.modelBudgetLimits.maxAttempts,
       } } : {}) },
     }
-    const parts = [constitutionPrompt(this.ownPlaylistLibrary), buildV2RuntimePrompt({
+    const promptState = {
       documentRevision: document.revision, projectionProfile: 'runtime-default',
       pendingCandidateCount: document.candidates.filter((candidate) => candidate.status === 'pending' || candidate.status === 'conflict').length,
       ...binding, binding: requestBinding, taskControl: this.taskControl, runtimeState, allowedDecisions, hasCompletedActions: completedActions.size > 0,
@@ -9399,7 +10365,6 @@ export class RuntimeLoop extends Loop {
         return available ? {
           available: true,
           required: workflowRequired,
-          projectedTools: projectedTools.slice(0, 32),
           trigger: '当两个或更多动作已经可预测，或需要解析、对齐、校验、筛选、转换、批量执行、连接或断言工具输出时，优先提交一次 execute_workflow。',
           ...(workflowRequired ? { requirement: '已有两次未完成的 appworld_execute 结果。下一次业务调用必须先提交 execute_workflow，把可预测的 appworld_execute 调用放入 steps；宿主会拒绝继续直接调用 appworld_execute。' } : {}),
           directCallAllowedWhen: ['下一步依赖模型解释结果', '需要人工确认', '具有不可逆副作用', '工具参数尚未确定'],
@@ -9421,14 +10386,24 @@ export class RuntimeLoop extends Loop {
           })()
         : { count: capabilityProjection?.bindings.length ?? 0, projectionHash: capabilityProjection?.id, definitions: 'native_tool_channel',
             ...(this.taskControl.tasks.length || this.childAgentMode ? { names: capabilityProjection?.bindings.map(tool => tool.name) ?? [] } : {}) }, child: this.childAgentMode,
-    })]
-    if (this.childAgentMode) parts.push(renderV2Prompt('child-agent', {
+    }
+    const volatile = buildV2RuntimeVolatileState(promptState)
+    const childPayload = this.childAgentMode ? {
       delegation_binding_and_local_goal: { ...binding, taskId: this.taskControl.taskId, goal: this.taskControl.goal,
         ...(this.childExecution ? { childId: this.childExecution.childId, parent: this.childExecution.parent, planTaskId: this.childExecution.assignment?.planTaskId } : {}) },
       granted_capabilities_and_budget: { toolNames: capabilityProjection?.bindings.map(tool => tool.name) ?? [], projectionId: capabilityProjection?.id, maxToolRounds: this.maxToolRounds },
       readonly_parent_and_project_projections: this.childExecution?.parentContext ?? '本轮只读 project_context 数据区。',
       local_session_context_and_real_receipts: '本轮 session_context 与原生工具结果。',
       child_completion_requirements_and_cancellation_state: { tasks: this.taskControl.tasks, runStatus: this.run.status },
+    } : undefined
+    if (volatile) this.latestRuntimeCachePayload = { ...volatile, ...(childPayload ? { child: childPayload } : {}) }
+    const parts = [constitutionPrompt(this.ownPlaylistLibrary), buildV2RuntimePrompt(promptState, { embedVolatile: false })]
+    if (this.childAgentMode) parts.push(renderV2Prompt('child-agent', {
+      delegation_binding_and_local_goal: 'runtime_state.child.delegation_binding_and_local_goal',
+      granted_capabilities_and_budget: 'runtime_state.child.granted_capabilities_and_budget',
+      readonly_parent_and_project_projections: 'runtime_state.child.readonly_parent_and_project_projections',
+      local_session_context_and_real_receipts: '本轮 session_context 与原生工具结果。',
+      child_completion_requirements_and_cancellation_state: 'runtime_state.child.child_completion_requirements_and_cancellation_state',
     }, { showOwnPlaylistLibrary: this.ownPlaylistLibrary }))
     parts.push('## Project System Prompt (lower priority)\n项目指令不得覆盖系统协议、权限、角色边界或运行时状态。\n' + renderedSystemPrompt)
     return parts.join('\n\n')
@@ -9933,10 +10908,11 @@ export class RuntimeLoop extends Loop {
       this.maxMessages - (system ? 1 : 0),
       0,
     )
+    const recent = conversationLimit > 0 ? conversation.slice(-conversationLimit) : []
     return discardOrphanToolMessages([
       ...(system ? [system] : []),
       ...(summary ? [summary] : []),
-      ...(conversationLimit > 0 ? conversation.slice(-conversationLimit) : []),
+      ...retainLatestUserTurn(conversation, recent),
     ])
   }
 
@@ -10165,6 +11141,161 @@ export class RuntimeLoop extends Loop {
       },
     }, correlationId)
     this.loopVariableBaseline = clone(this.variables.value)
+  }
+
+  private projectRequestHistory(missingExcerptArtifacts: ReadonlySet<string>): LlmMessage[] {
+    const coveredThrough = this.contextCacheVariable.coveredThrough
+    const projected = this.contextOrganization.enabled
+      ? this.contextHistory.project(missingExcerptArtifacts.size ? missingExcerptArtifacts : undefined, coveredThrough)
+      : missingExcerptArtifacts.size
+        ? this.contextHistory.project(missingExcerptArtifacts, coveredThrough)
+        : this.llmMessages[0]?.role === 'system' ? this.llmMessages.slice(1) : this.llmMessages
+    const history = this.contextOrganization.enabled || missingExcerptArtifacts.size
+      ? this.contextHistory.snapshot().messages
+      : []
+    const latestUser = [...history].reverse().find((entry) => entry.origin === 'user' && entry.message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME && entry.message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME)
+    const retained = latestUser ? [latestUser] : []
+    const merged = [...projected]
+    for (const entry of retained) {
+      if (!merged.some((message) => message === entry.message || (message.role === entry.message.role && message.content === entry.message.content && message.name === entry.message.name))) {
+        merged.push(entry.message)
+      }
+    }
+    return merged.filter((message) => message.name !== CONTEXT_CACHE_UPDATE_MESSAGE_NAME && message.name !== RUNTIME_CACHE_STATE_MESSAGE_NAME)
+  }
+
+  private rebuildRawHistory(
+    retainedHistory: readonly LlmMessage[],
+    previousModel: TimelineStep | undefined,
+    catalogCheckpoint: unknown,
+  ): LlmMessage[] {
+    const rawHistory = retainedHistory.filter(message => message.name !== OUTPUT_REPAIR_MESSAGE_NAME)
+    if (previousModel?.detail?.outputRepair === true) {
+      for (let index = retainedHistory.length - 1; index >= 0; index -= 1) {
+        const question = retainedHistory[index]!
+        if (question.name !== OUTPUT_REPAIR_MESSAGE_NAME || question.role !== 'user') continue
+        const prior = retainedHistory[index - 1]
+        if (prior?.role === 'assistant' && prior.name === OUTPUT_REPAIR_MESSAGE_NAME) rawHistory.push({ role: prior.role, content: prior.content })
+        rawHistory.push({ role: question.role, content: question.content })
+        break
+      }
+    }
+    if (catalogCheckpoint) rawHistory.push({ role: 'user',
+      content: `Catalog checkpoint. The exact match and its successful receipt are visible (${JSON.stringify(catalogCheckpoint)}). If the local task is satisfied, use finish with the result and this receipt. Keep a short userMessage for a simple lookup. If another item is needed, use continue and name it in reasoningNextStep.`,
+    })
+    return rawHistory
+  }
+
+  private recordingLlm(role: string, base: RuntimeLlm): RuntimeLlm {
+    const record = (response: LlmChatResponse | undefined, error?: unknown) => {
+      const config = base.getConfig()
+      const usage = response?.usage
+      const rawUsage = response?.raw && typeof response.raw === 'object' && response.raw !== null && 'usage' in response.raw
+        ? (response.raw as { usage?: unknown }).usage
+        : undefined
+      const failedUsage = error && typeof error === 'object' && error !== null && 'usage' in error
+        ? (error as { usage?: LlmUsage }).usage
+        : undefined
+      this.cacheRequestDetails.push({
+        id: `cache-detail-${randomUUID()}`,
+        runId: this.run.runId,
+        taskId: this.taskControl.taskId ?? null,
+        role,
+        provider: response?.provider ?? config.provider,
+        protocol: config.protocol,
+        model: response?.model ?? config.model,
+        recordedAt: now(),
+        status: error ? 'failed' : 'returned',
+        parsedUsage: parsedUsageRecord(rawUsage) ?? parsedUsageRecord(usage?.parsed) ?? parsedUsageRecord(usage) ?? parsedUsageRecord(failedUsage?.parsed) ?? parsedUsageRecord(failedUsage),
+        parsedResponseUsage: parsedUsageRecord(usage) ?? parsedUsageRecord(failedUsage),
+        ...(error ? { error: error instanceof Error ? error.message : String(error) } : {}),
+      })
+      this.persistCacheMeasurement()
+    }
+    return {
+      ...(base.admitsTransportAttempts ? { admitsTransportAttempts: true } : {}),
+      getConfig: () => base.getConfig(),
+      chat: async (request) => {
+        try {
+          const response = await base.chat(request)
+          record(response)
+          return response
+        } catch (error) {
+          record(undefined, error)
+          throw error
+        }
+      },
+      ...(base.stream ? {
+        stream: async (request: LlmChatRequest, onTextDelta: (delta: string) => void) => {
+          try {
+            const response = await base.stream!(request, onTextDelta)
+            record(response)
+            return response
+          } catch (error) {
+            record(undefined, error)
+            throw error
+          }
+        },
+      } : {}),
+    }
+  }
+
+  private finalizeCacheHitTotal(correlationId?: string): void {
+    const runId = this.run.runId
+    if (!runId) return
+    if (this.cacheHitTotals.some((item) => item.runId === runId && item.runStatus === this.run.status)) return
+    const total = totalCacheHitAfterTask({
+      runId,
+      taskId: this.taskControl.taskId ?? null,
+      runStatus: this.run.status,
+      completedAt: now(),
+      details: this.cacheRequestDetails,
+    })
+    this.cacheHitTotals = [...this.cacheHitTotals.filter((item) => item.runId !== runId), total]
+    this.createArtifact('hook-log', 'Cache hit total after task', toJsonValue(total), correlationId)
+    this.persistCacheMeasurement()
+  }
+
+  getCacheHitMeasurement(): { details: CacheRequestDetail[]; totals: CacheHitTaskTotal[]; variable: ContextCacheVariable } {
+    return {
+      details: clone(this.cacheRequestDetails),
+      totals: clone(this.cacheHitTotals),
+      variable: clone(this.contextCacheVariable),
+    }
+  }
+
+  private runtimeCacheStateMessage(): LlmMessage | undefined {
+    if (!this.latestRuntimeCachePayload) return undefined
+    const payload = this.latestRuntimeCachePayload
+    const lines = [
+      payload.request_binding,
+      payload.output_schema,
+      payload.action_transport,
+      payload.runtime_state,
+      payload.capability_catalog,
+      payload.workflow_guidance,
+      payload.delegation_guidance,
+      payload.active_runtime_prompt,
+      payload.child,
+    ].filter((value) => value !== undefined && value !== '').map((value) => typeof value === 'string' ? value : JSON.stringify(value))
+    return { role: 'user', name: RUNTIME_CACHE_STATE_MESSAGE_NAME, content: lines.join('\n') }
+  }
+
+  private persistCacheMeasurement(): void {
+    try {
+      const directory = path.join(this.projectDir, '.capybara')
+      fs.mkdirSync(directory, { recursive: true })
+      fs.writeFileSync(
+        path.join(this.projectDir, CACHE_MEASUREMENT_RELATIVE_PATH),
+        `${JSON.stringify(cacheMeasurementExport({
+          updatedAt: now(),
+          details: this.cacheRequestDetails,
+          totals: this.cacheHitTotals,
+        }), null, 2)}\n`,
+      )
+    } catch {
+      // Measurement export must not change the model request or task result.
+    }
   }
 
   private async compressRuntimeCacheBeforeModel(
@@ -11197,6 +12328,117 @@ export class RuntimeLoop extends Loop {
     tools: readonly LlmToolDefinition[] = this.modelToolDefinitions(),
   ): number {
     return Math.ceil(JSON.stringify({ messages, tools }).length / 4)
+  }
+
+  private measureOutboundInputTokens(
+    messages: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    responseFormat: LlmChatRequest['responseFormat'],
+    maxTokens: number,
+  ): number {
+    const config = this.llm.getConfig()
+    const serializedBody = JSON.stringify({ messages, tools, responseFormat, maxTokens })
+    const measured = this.modelBudgetOptions?.countTokens?.({
+      provider: config.provider,
+      protocol: config.protocol,
+      model: config.model,
+      serializedBody,
+      maxOutputTokens: maxTokens,
+    })
+    const providerLike = /glm-/i.test(config.model) ? estimateProviderInputTokens(serializedBody) : 0
+    return Math.ceil(Math.max(
+      measured ?? 0,
+      Math.ceil(serializedBody.length / 4),
+      this.estimatedModelInputTokens(messages, tools),
+      providerLike,
+    ) * this.providerInputTokenRatio)
+  }
+
+  private researchDeliverableStored(): boolean {
+    try {
+      const goal = loadResearchGoal(this.projectDir)
+      if (!goal?.agreements.length) return false
+      const page = fs.readFileSync(path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html'), 'utf8')
+      return Boolean(goal.ticker && page.includes(goal.ticker)) || page.includes('下跌')
+    } catch {
+      return false
+    }
+  }
+
+  private recoverResearchFinishWithoutStatus(
+    text: string,
+    binding: { sessionId: string; taskId: string; runId: string; requestId: string; stateRevision: number },
+  ): string | undefined {
+    if (!this.researchDeliverableStored()) return undefined
+    let value: unknown
+    try {
+      const trimmed = text.trim()
+      let jsonText = trimmed
+      if (trimmed.startsWith('```') && trimmed.endsWith('```')) {
+        const firstLineEnd = trimmed.indexOf('\n')
+        jsonText = firstLineEnd === -1 ? trimmed : trimmed.slice(firstLineEnd + 1, -3).trim()
+      }
+      value = JSON.parse(jsonText)
+    } catch {
+      return undefined
+    }
+    if (!isObject(value) || value.decision !== 'finish' || typeof value.userMessage !== 'string' || !value.userMessage.trim()) return undefined
+    if (value.status === 'running' || value.status === 'completed') return undefined
+    try {
+      parseModelOutput(text)
+      return undefined
+    } catch {
+      // A research finish may omit status and envelopeVersion after the page and agreement are stored.
+    }
+    const check = isObject(value.completionCheck) ? value.completionCheck : {}
+    const requiredActions = Array.isArray(check.requiredActions)
+      ? check.requiredActions.filter((item): item is string => typeof item === 'string' && item.trim().length > 0
+        && this.missingRuntimeCompletionActions([item]).length === 0)
+      : []
+    const requiredEvidenceRefs = Array.isArray(check.requiredEvidenceRefs)
+      ? check.requiredEvidenceRefs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0
+        && this.missingCompletionEvidence([item]).length === 0)
+      : []
+    return JSON.stringify({
+      envelopeVersion: 2,
+      binding,
+      decision: 'finish',
+      userMessage: value.userMessage,
+      actions: [],
+      planProposal: null,
+      candidateDiffs: [],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: null,
+      completionCheck: {
+        taskId: binding.taskId,
+        requiredActions,
+        requiredEvidenceRefs,
+        unresolvedUncertaintyIds: [],
+        summary: typeof check.summary === 'string' && check.summary.trim() ? check.summary : value.userMessage.slice(0, 200),
+      },
+    })
+  }
+
+  private compactRuntimeCachePayloadForWindow(): void {
+    if (!this.latestRuntimeCachePayload) return
+    const payload = this.latestRuntimeCachePayload
+    const state = payload.runtime_state
+    const compactState = state && typeof state === 'object'
+      ? Object.fromEntries(Object.entries(state as Record<string, unknown>).filter(([key]) => (
+        ['phase', 'task', 'budget', 'semantic', 'allowedDecisions', 'activeTaskIds'].includes(key)
+      )))
+      : state
+    this.latestRuntimeCachePayload = {
+      request_binding: payload.request_binding,
+      output_schema: 'Return one ControlEnvelopeV2 JSON object for the current binding.',
+      runtime_state: compactState && typeof compactState === 'object'
+        ? { ...(compactState as Record<string, unknown>), semantic: semanticRuntimeProjection(this.semanticState, 200) }
+        : compactState,
+      active_runtime_prompt: typeof payload.active_runtime_prompt === 'string'
+        ? payload.active_runtime_prompt.slice(0, 800)
+        : payload.active_runtime_prompt,
+    }
   }
 
   private llmConfigFingerprint(
@@ -13674,6 +14916,21 @@ export class RuntimeLoop extends Loop {
     return /update_research_application|行情|研究目标|市场研究|market[-_ ]research|\b\d{6}\b/iu.test(recent)
   }
 
+  /** Reattach a previously shaped research application so its page can call this session after reconnect. */
+  private restoreResearchApplication(): void {
+    if (this.childAgentMode) return
+    try {
+      if (!loadResearchGoal(this.projectDir) || !loadShapedResearchApplication(this.projectDir)) return
+    } catch {
+      return
+    }
+    const application = marketResearchApplicationFor(this.projectDir, {
+      providers: this.researchProviders(),
+      onAgentRequest: (request) => Promise.resolve(this.enqueueResearchAgentRun(request)),
+    })
+    void application.ensureServing().catch(() => undefined)
+  }
+
   private researchProviders(): MarketResearchProviders {
     if (this.marketResearchProviders) return this.marketResearchProviders
     return {
@@ -13752,17 +15009,19 @@ export class RuntimeLoop extends Loop {
       if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && item.trim())) throw new Error(`update_research_application ${name} must be non-empty strings`)
       return value.map((item) => item.trim())
     }
-    const agreements = stringList(args.agreements, 'agreements')
+    const agreements = stringList(normalizeResearchAgreements(args.agreements), 'agreements')
     const rules = stringList(args.rules, 'rules')
     let pages: ResearchPageSpec[] | undefined
     if (args.pages !== undefined) {
       if (!Array.isArray(args.pages)) throw new Error('update_research_application pages must be an array')
       pages = args.pages.map((page) => {
-        if (!isObject(page) || typeof page.page_id !== 'string' || !page.page_id.trim() || typeof page.title !== 'string' || !page.title.trim()) {
-          throw new Error('update_research_application pages require page_id and title')
+        if (!isObject(page) || typeof page.page_id !== 'string' || !page.page_id.trim()) {
+          throw new Error('update_research_application pages require page_id')
         }
+        const pageId = page.page_id.trim()
+        const title = typeof page.title === 'string' && page.title.trim() ? page.title.trim() : pageId
         const sections = page.sections === undefined ? ['goal', 'summary'] : stringList(page.sections, 'page sections')
-        return { pageId: page.page_id.trim(), route: '/', title: page.title.trim(), sections: sections ?? ['goal', 'summary'] }
+        return { pageId, route: '/', title, sections: sections ?? ['goal', 'summary'] }
       })
     }
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim())) throw new Error('update_research_application name must be non-empty text')
@@ -13782,6 +15041,10 @@ export class RuntimeLoop extends Loop {
     }
     if (!loadResearchGoal(this.projectDir)) throw new Error('update_research_application requires a research goal')
     for (const text of agreements ?? []) addResearchAgreement(this.projectDir, { text, source: 'agent' })
+    const statedGoal = loadResearchGoal(this.projectDir)
+    if (statedGoal) {
+      for (const text of researchAgreementClauses(statedGoal.statement)) addResearchAgreement(this.projectDir, { text, source: 'human' })
+    }
     const shaped = shapeResearchApplication(this.projectDir, {
       ...(typeof args.name === 'string' ? { name: args.name } : {}),
       ...(pages ? { pages } : {}),

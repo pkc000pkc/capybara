@@ -187,14 +187,14 @@ test('a real model tool round recalls frozen project memory then applies an evid
     requests.push(request)
     if (requests.length === 1) {
       assert.ok(request.tools?.some((tool) => tool.name === 'recall_context'))
-      assert.equal(request.messages[0]!.content.includes(request.tools!.find((tool) => tool.name === 'recall_context')!.description!), false,
+      assert.equal(request.messages.map(message => message.content).join('\n').includes(request.tools!.find((tool) => tool.name === 'recall_context')!.description!), false,
         'native tool descriptions are not duplicated in the system capability catalog')
-      const projectBinding = JSON.parse(request.messages[0]!.content.match(/<!-- capybara:context-binding data=(\{"scope":"project",[^\n]+?\}) -->/)![1]!)
+      const projectBinding = JSON.parse(request.messages.map(message => message.content).join('\n').match(/<!-- capybara:context-binding data=(\{"scope":"project",[^\n]+?\}) -->/)![1]!)
       assert.equal(projectBinding.documentId, f.project.snapshot().id, 'even an empty active project projection carries its real document binding')
       return { provider: 'custom', model: 'test', raw: {}, text: '', finishReason: 'tool_calls', toolCalls: [{ id: 'recall-call', name: 'recall_context', arguments: { query: '退款', scope: 'both', limit: 5 } }] }
     }
-    const system = request.messages[0]!.content
-    const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+    const system = request.messages.map(message => message.content).join('\n')
+    const binding = JSON.parse([...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
     const base: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [], planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
     if (requests.length === 2) {
       const result = JSON.parse(request.messages.find((message) => message.role === 'tool' && message.name === 'recall_context')!.content)
@@ -203,15 +203,17 @@ test('a real model tool round recalls frozen project memory then applies an evid
       assert.ok(recalled!.hits.some((hit) => hit.body.includes('120')))
       assert.ok(recalled!.hits.some((hit) => hit.body.includes('125')))
       assert.equal(loop!.exportState().contextDocument!.information.length, 0, 'retrieval alone never promotes facts')
-      const contextBinding = JSON.parse(system.match(/<!-- capybara:context-binding data=(\{"scope":"session",[^\n]+?\}) -->/)![1]!)
+      const contextView = [...request.messages].reverse().find((message) => message.name === 'context_cache_update' && message.content.includes('# Project Context'))?.content ?? system
+      const contextBinding = JSON.parse(contextView.match(/<!-- capybara:context-binding data=(\{"scope":"session",[^\n]+?\}) -->/)![1]!)
       base.decision = 'propose_diff'
       base.candidateDiffs = recalled!.hits.filter((hit) => hit.body.includes('120') || hit.body.includes('125')).map((hit, index) => ({ ...contextBinding,
         candidateId: hit.candidateId!, target: { section: 'information', headingPath: ['召回依据'] },
         operation: 'add_entry', payload: { body: hit.body, evidenceRefs: hit.evidenceRefs }, idempotencyKey: `recalled-refund-diff-${index}` }))
     } else {
       assert.equal(requests.length, 3)
-      assert.match(system, /证据 B 记录 120 美元/)
-      assert.match(system, /证据 A 记录 125 美元/)
+      const requestText = request.messages.map((message) => message.content).join('\n')
+      assert.match(requestText, /证据 B 记录 120 美元/)
+      assert.match(requestText, /证据 A 记录 125 美元/)
       base.decision = 'finish'; base.userMessage = '已找回并分别保留两方记录。'
       base.completionCheck = { taskId: binding.taskId, requiredActions: ['tool:recall_context'], requiredEvidenceRefs: [], unresolvedUncertaintyIds: [], summary: '已验证召回及文档提交' }
     }
@@ -242,8 +244,8 @@ test('a scoped evidence request accepts recalled material only with its stored r
   let loop: RuntimeLoop | undefined
   let rounds = 0, source: { candidateId: string; recallId: string } | undefined
   const llm: RuntimeLlm = { getConfig: config, chat: async request => {
-    const system = request.messages[0]!.content
-    const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
+    const system = request.messages.map(message => message.content).join('\n')
+    const binding = JSON.parse([...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
     const base: ControlEnvelopeV2 = { envelopeVersion: 2, binding, decision: 'continue', userMessage: '', actions: [],
       planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null }
     const tool = (id: string, name: string, args: Record<string, unknown>): LlmChatResponse =>

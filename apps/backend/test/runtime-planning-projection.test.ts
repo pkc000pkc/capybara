@@ -9,12 +9,15 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimePlanTask, RuntimeRequestB
 import { LlmToolArgumentsError, type LlmChatRequest, type LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match); return JSON.parse(match[0])
 }
 function phase(request: LlmChatRequest): string {
-  const match = request.messages[0]!.content.match(/"execution":(\{[^{}]+\})/)
-  assert.ok(match); return JSON.parse(match[1]!).phase
+  const runtime = [...request.messages].reverse().find(message => message.name === 'runtime_state')?.content
+    ?? request.messages.map(message => message.content).join('\n')
+  const line = runtime.split('\n').filter(item => item.startsWith('{"taskId":')).at(-1)
+  assert.ok(line)
+  return JSON.parse(line).execution.phase
 }
 function reply(request: LlmChatRequest, overrides: Partial<ControlEnvelopeV2>): LlmChatResponse {
   return { provider: 'custom', model: 'stage-test', finishReason: 'stop', raw: {}, text: JSON.stringify({
@@ -94,7 +97,7 @@ test('Skill activation follows its plan node across reconnect and stays outside 
   ]
   let round = 0
   const f = fixture(request => {
-    const system = request.messages[0]!.content
+    const system = request.messages.map(message => message.content).join('\n')
     const plan = (basePlanRevision: number) => reply(request, { decision: 'propose_plan', planProposal: { basePlanRevision, goal: '按真实来源写入', tasks: nodes.map(node => node.status === 'pending' ? { ...node, requiredActions: [] } : node) } })
     const scopedBody = 'INVESTIGATION_ONLY_GUIDE'
     if (++round === 1) {
@@ -207,7 +210,7 @@ test('the actual request fits complete Skill blocks while the session preserves 
   const largeReference = `LARGE_REFERENCE_START_${'B'.repeat(48_000)}_LARGE_REFERENCE_END`
   let round = 0, artifactId: string
   const f = fixture(request => {
-    const system = request.messages[0]!.content
+    const system = request.messages.map(message => message.content).join('\n')
     const prompt = system.split('## Project System Prompt (lower priority)')[1]!.split('# Project Context')[0]!
     assert.match(prompt, /SMALL_GUIDE_BODY[\s\S]*COMPLETE_SMALL_REFERENCE/)
     assert.doesNotMatch(prompt, /LARGE_GUIDE_START|LARGE_GUIDE_END|LARGE_REFERENCE_START|LARGE_REFERENCE_END/)
@@ -257,10 +260,10 @@ test('a required planning round leads through investigation, execution and verif
     assert.equal(request.responseFormat, names.size > 0 ? 'text' : 'json')
     if (calls === 1) {
       assert.equal(phase(request), 'planning'); assert.deepEqual(request.tools, [])
-      assert.ok(request.messages[0]!.content.includes('stage:stage_write'))
-      assert.match(request.messages[0]!.content, /按 `execution\.activeTaskIds` 处理当前节点/)
-      assert.doesNotMatch(request.messages[0]!.content, /"status":"running","content":"brief reason/)
-      assert.doesNotMatch(request.messages[0]!.content, /System variable authoring protocol|^- stage_(read|write):/m)
+      assert.ok(request.messages.map(message => message.content).join('\n').includes('stage:stage_write'))
+      assert.match(request.messages.map(message => message.content).join('\n'), /按 `execution\.activeTaskIds` 处理当前节点/)
+      assert.doesNotMatch(request.messages.map(message => message.content).join('\n'), /"status":"running","content":"brief reason/)
+      assert.doesNotMatch(request.messages.map(message => message.content).join('\n'), /System variable authoring protocol|^- stage_(read|write):/m)
     }
     if (calls === 1) {
       return reply(request, { decision: 'propose_plan', planProposal: { basePlanRevision: 0, goal: '按来源生成结果并验证', tasks: nodes.map(node => ({ ...node, requiredActions: [] })) },
@@ -268,9 +271,9 @@ test('a required planning round leads through investigation, execution and verif
     }
     if ([3, 5, 7].includes(round)) {
       const node = nodes[(round - 3) / 2]!
-      const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       assert.deepEqual(state.execution.activeTaskIds, [node.id])
-      const schema = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"type":"object","additionalProperties":false,"required":["envelopeVersion"'))!)
+      const schema = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').find(line => line.startsWith('{"type":"object","additionalProperties":false,"required":["envelopeVersion"'))!)
       const progress = schema.properties.planProgress.anyOf[0].properties
       assert.equal(progress.basePlanRevision.const, state.planRevision)
       assert.deepEqual(progress.nodes.items.properties.id.enum, [node.id])
@@ -289,7 +292,7 @@ test('a required planning round leads through investigation, execution and verif
     if (round === 2 || round === 6) {
       assert.equal(phase(request), round === 2 ? 'investigation' : 'verification')
       assert.ok(names.has('stage_read')); assert.ok(!names.has('stage_write')); assert.ok(!names.has('run_skill_script'))
-      assert.doesNotMatch(request.messages[0]!.content, /apply_system_variable_changes|^- stage_write:/m)
+      assert.doesNotMatch(request.messages.map(message => message.content).join('\n'), /apply_system_variable_changes|^- stage_write:/m)
       assert.ok(request.messages.every(message => message.role !== 'assistant' || !message.content.includes('"decision":"propose_plan"')))
       return call('stage_read', round === 2 ? 'read' : 'verify')
     }
@@ -324,8 +327,8 @@ test('an early finish and draft leave the accepted plan intact until its origina
   let calls = 0
   let earlyBinding: RuntimeRequestBinding
   const f = fixture(request => {
-    const system = request.messages[0]!.content
-    const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const system = request.messages.map(message => message.content).join('\n')
+    const state = JSON.parse(system.split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     const schema = JSON.parse(system.split('\n').find(line => line.startsWith('{"type":"object","additionalProperties":false,"required":["envelopeVersion"'))!)
     if (++calls === 1) return reply(request, { decision: 'propose_plan', planProposal: { basePlanRevision: 0, goal: '写入结果', tasks: [{
       id: 'write', title: '写入结果', phase: 'execution', owner: 'parent', dependsOn: [], capabilityIds: ['stage_write'],
@@ -382,8 +385,8 @@ test('a plan amendment activates an added prerequisite and preserves the earlier
   let calls = 0
   const f = fixture(request => {
     calls++
-    const system = request.messages[0]!.content
-    const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const system = request.messages.map(message => message.content).join('\n')
+    const state = JSON.parse(system.split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     const progress = (id: string, ref: string) => ({ decision: 'complete_plan_nodes' as const,
       planProgress: { basePlanRevision: state.planRevision, nodes: [{ id, actionRefs: [ref], evidenceRefs: [] }] } })
     if (calls === 1) {
@@ -477,8 +480,8 @@ test('a bound branch question leaves independent work runnable and is answered o
       return reply(request, { decision: 'ask_user', userMessage: '请确认读取的来源。', actions: [{ kind: 'ask_user', question: '请确认读取的来源。', blockingTaskIds: ['input'] }] })
     }
     if (calls === 3) {
-      const system = request.messages[0]!.content
-      const schema = JSON.parse(system.split('\n').find(line => line.startsWith('{"type":"object"'))!)
+      const system = request.messages.map(message => message.content).join('\n')
+      const schema = JSON.parse(system.split('\n').filter(line => line.startsWith('{"type":"object"')).at(-1)!)
       assert.deepEqual(schema.properties.actions.items.properties.blockingTaskIds.items.enum, [binding(request).taskId, 'prepare'])
       questionId = f.loop.exportState().taskControl!.branchBlocks![0]!.id
       return reply(request, { decision: 'ask_user', userMessage: '请再次确认读取的来源。',
@@ -506,7 +509,7 @@ test('a bound branch question leaves independent work runnable and is answered o
       assert.ok(names?.includes('stage_read'))
       assert.ok(!names?.includes('stage_write'))
       assert.ok(request.messages.some(message => message.content.includes('确认读取现有结果')))
-      const runtime = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const runtime = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       const humanReply = runtime.branchHumanReplies[0]
       assert.deepEqual(humanReply.taskIds, ['input'])
       assert.equal(humanReply.replyMessageId, 'answer-branch')
@@ -594,7 +597,7 @@ test('a human-input phase keeps tools on the independent branch and resumes with
         assert.ok(request.tools?.some(tool => tool.name === 'stage_read'))
         return call('stage_read', 'auth-parallel-read')
       case 5: {
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         return reply(request, { decision: 'wait', waitSpec: { signalType: 'user', reason: '等已登记的授权',
           correlationIds: [state.branchBlocks[0].id], condition: { eventType: 'capybara.human.reply' }, deadlineRef: null, blockingTaskIds: ['authorize'] } })
       }
@@ -603,12 +606,12 @@ test('a human-input phase keeps tools on the independent branch and resumes with
         return plan(request, 1, [{ ...authorize, owner: 'user' }, lookedUp])
       case 7:
         assert.match(request.messages.at(-1)!.content, /RUNTIME_PLAN_BLOCKED_BRANCH_CHANGED/)
-        assert.match(request.messages[0]!.content, /"planRevision":1/)
+        assert.match(request.messages.map(message => message.content).join('\n'), /"planRevision":1/)
         return plan(request, 1, [authorize, lookedUp])
       case 8: {
         assert.equal(phase(request), 'human_input')
         assert.deepEqual(request.tools, [])
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         const response = state.branchHumanReplies[0]
         assert.equal(response.replyMessageId, 'authorized-only-report')
         assert.deepEqual(response.taskIds, ['authorize'])
@@ -617,7 +620,7 @@ test('a human-input phase keeps tools on the independent branch and resumes with
       }
       case 9: {
         assert.match(request.messages.at(-1)!.content, /RUNTIME_PLAN_OBLIGATION_REMOVED/)
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         assert.equal(state.planRevision, 2)
         assert.deepEqual(state.tasks[1].completionConditions, lookup.completionConditions)
         const response = state.branchHumanReplies[0]
@@ -625,7 +628,7 @@ test('a human-input phase keeps tools on the independent branch and resumes with
       }
       case 10: {
         assert.match(request.messages.at(-1)!.content, /RUNTIME_PLAN_REVISION_MISMATCH.*basePlanRevision 2/)
-        const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+        const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
         assert.equal(state.planRevision, 2)
         const response = state.branchHumanReplies[0]
         return plan(request, 2, [{ ...authorize, status: 'completed', requiredActions: [response.completionActionRef] }, lookedUp])
@@ -966,7 +969,7 @@ test('an independent review resumes the accepted plan and preserves its original
   let reviewRevision = 0
   const f = fixture(request => {
     calls++
-    const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     if (calls === 1) {
       assert.equal(phase(request), 'planning')
       assert.ok(!state.execution.allowedDecisions.includes('resume_plan'))
@@ -1022,7 +1025,7 @@ test('rejecting a later node keeps current stage tools available for unfinished 
   let calls = 0
   const f = fixture(request => {
     calls++
-    const state = JSON.parse(request.messages[0]!.content.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const state = JSON.parse(request.messages.map(message => message.content).join('\n').split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     if (calls === 1) return reply(request, { decision: 'propose_plan', planProposal: { basePlanRevision: 0, goal: '读取并核对来源', tasks: nodes } })
     const progress = (id: string, actionRefs: string[]) => ({ basePlanRevision: state.planRevision, nodes: [{ id, actionRefs, evidenceRefs: [] }] })
     if (calls >= 2 && calls <= 4) {

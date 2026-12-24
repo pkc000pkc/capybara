@@ -13,7 +13,7 @@ import type { ClientCommand, ControlEnvelopeV2, RuntimeRequestBinding, ServerEve
 import type { LlmChatRequest, LlmChatResponse } from '#util/llm'
 
 function binding(request: LlmChatRequest): RuntimeRequestBinding {
-  const match = request.messages[0]!.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  const match = [...request.messages.map(message => message.content).join('\n').matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)
   assert.ok(match); return JSON.parse(match[0])
 }
 function reply(request: LlmChatRequest, fields: Partial<ControlEnvelopeV2>): LlmChatResponse {
@@ -68,6 +68,39 @@ test('a real wait requires every correlation, deduplicates signals and cannot be
   } finally { f.close() }
 })
 
+test('a runtime/deadline wait uses the created deadline and an unsupported wait can be repaired', async () => {
+  let calls = 0
+  const deadline = fixture(request => {
+    if (++calls === 1) return call('create_wait_deadline', 'timer-alias', { timeout_ms: 400 })
+    if (calls === 2) {
+      const result = JSON.parse(request.messages.find(message => message.role === 'tool' && message.name === 'create_wait_deadline')!.content).result
+      return reply(request, { decision: 'wait', waitSpec: { reason: '等待观察窗口结束', signalType: 'runtime', correlationIds: [result.deadlineRef], condition: { eventType: 'runtime/deadline', status: 'expired' }, deadlineRef: result.deadlineRef } })
+    }
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('timed_out'))
+    return finish(request)
+  })
+  try {
+    const done = deadline.until('completed'); deadline.start(); await done
+    assert.equal(calls, 3)
+    assert.equal(deadline.loop.exportState().snapshot.waits!.subscriptions[0]!.status, 'timed_out')
+    assert.equal(deadline.loop.exportState().snapshot.waits!.subscriptions[0]!.spec.condition.eventType, 'deadline')
+  } finally { deadline.close() }
+
+  let repairs = 0
+  const unsupported = fixture(request => {
+    if (++repairs === 1) {
+      return reply(request, { decision: 'wait', waitSpec: { reason: '等待未知运行时事件', signalType: 'runtime', correlationIds: ['missing-event'], condition: { eventType: 'runtime/unknown' }, deadlineRef: null } })
+    }
+    assert.match(request.messages.map(message => message.content).join('\n'), /WAIT_RUNTIME_EVENT_UNSUPPORTED/)
+    return finish(request)
+  })
+  try {
+    const done = unsupported.until('completed'); unsupported.start(); await done
+    assert.equal(repairs, 2)
+    assert.equal(unsupported.loop.exportState().snapshot.run.status, 'completed')
+  } finally { unsupported.close() }
+})
+
 test('a host-clock deadline resumes with timed_out and never claims business success', async () => {
   let calls = 0, expiresAt = 0
   const f = fixture(request => {
@@ -78,7 +111,7 @@ test('a host-clock deadline resumes with timed_out and never claims business suc
       return reply(request, { decision: 'wait', waitSpec: { reason: '等待观察窗口结束', signalType: 'runtime', correlationIds: [result.deadlineRef], condition: { eventType: 'deadline' }, deadlineRef: result.deadlineRef } })
     }
     assert.ok(Date.now() >= expiresAt)
-    assert.ok(request.messages[0]!.content.includes('timed_out'))
+    assert.ok(request.messages.map(message => message.content).join('\n').includes('timed_out'))
     return finish(request)
   })
   try {
@@ -296,7 +329,7 @@ test('all unexpired host deadlines remain visible beyond the old three-item proj
     const result = JSON.parse(request.messages.filter(message => message.role === 'tool' && message.name === 'create_wait_deadline').at(-1)!.content)
     assert.equal(result.ok, true)
     ids.push(result.result.deadlineRef)
-    for (const id of ids) assert.ok(request.messages[0]!.content.includes(id), `missing live host deadline ${id}`)
+    for (const id of ids) assert.ok(request.messages.map(message => message.content).join('\n').includes(id), `missing live host deadline ${id}`)
     assert.equal(f.loop.exportState().snapshot.waits!.deadlines.length, 5)
     return finish(request)
   })

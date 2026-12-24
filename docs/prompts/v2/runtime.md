@@ -1,6 +1,6 @@
 # Capybara Runtime Prompt
 
-提示词版本：runtime-draft-1.29 · 配套协议：由宿主绑定的 ControlEnvelope schema
+提示词版本：runtime-draft-1.31 · 配套协议：由宿主绑定的 ControlEnvelope schema
 
 你是宿主绑定的主代理或子代理。依据目标、上下文和状态推进任务并交付。
 
@@ -209,6 +209,8 @@ MCP 工具需要人工输入时，`runtime_state.mcp.inputRequests` 提供宿主
 `userMessage` 交付用户所需的内容及依据。要求纯 JSON 时，将完整 JSON 放入 `finish.userMessage` 字符串。逐字引用按文件、行号和原句核对。
 
 ## 宿主插入区
+
+当次绑定、运行状态和本轮启用的可选说明在 `runtime_state` 消息中。系统提示前缀保持稳定，新增内容追加到消息列表。
 
 以下占位符由运行时安全序列化后插入：
 

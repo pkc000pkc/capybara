@@ -1751,7 +1751,7 @@ export default defineHook({
       }
     }
     modelCalls += 1
-    const systemPrompt = request.messages[0]?.content ?? ''
+    const systemPrompt = request.messages.map((message) => message.content).join('\n')
     if (modelCalls === 1) {
       assert.match(systemPrompt, /Persistent declarative context/)
       assert.match(systemPrompt, /Recurring lifecycle behavior/)
@@ -2830,7 +2830,7 @@ test('attaching a tool automatically binds and renders its harness', async () =>
     }
     assert.ok(request.tools?.some((tool) => tool.name === 'read_file'))
     assert.equal(request.tools?.some((tool) => tool.name === 'delete_file'), false)
-    assert.match(request.messages[0]?.content ?? '', /Inspect files progressively/)
+    assert.match(request.messages.map((message) => message.content).join('\n'), /Inspect files progressively/)
     return {
       provider: 'custom',
       model: 'test-model',
@@ -3856,9 +3856,10 @@ test('model-loaded skill references and scripts reach subsequent model requests'
     })
     await client.waitFor('chat.assistant.completed')
     assert.equal(requests.length, 4)
-    assert.doesNotMatch(requests[0]?.messages[0]?.content ?? '', /# Project Files/)
-    assert.match(requests[1]?.messages[0]?.content ?? '', /# Project Files/)
-    assert.match(requests[2]?.messages[0]?.content ?? '', /skill reference: references\/safety\.md/)
+    const requestText = (request: LlmChatRequest | undefined) => request?.messages.map(message => message.content).join('\n') ?? ''
+    assert.doesNotMatch(requestText(requests[0]), /# Project Files/)
+    assert.match(requestText(requests[1]), /# Project Files/)
+    assert.match(requestText(requests[2]), /skill reference: references\/safety\.md/)
     const scriptResult = requests[3]?.messages.find(
       (message) => message.role === 'tool' && message.name === 'run_skill_script',
     )
@@ -3866,7 +3867,7 @@ test('model-loaded skill references and scripts reach subsequent model requests'
     const projectedReference = JSON.parse(requests[3]!.messages.find(message => message.role === 'tool' && message.name === 'read_skill_resource')!.content)
     assert.equal(projectedReference.result.content, undefined)
     assert.equal(projectedReference.result.contentRef, 'active_skill_context')
-    assert.match(requests[3]!.messages[0]!.content, /# File Safety/)
+    assert.match(requestText(requests[3]), /# File Safety/)
     const snapshotIndex = client.events.length
     client.send('runtime.snapshot.get', {})
     const snapshot = await client.waitFor('runtime.snapshot', () => true, snapshotIndex)

@@ -1043,8 +1043,89 @@ test('Chat Completions forwards explicit reasoning controls for provider-compati
       reasoningEffort: 'none', thinking: { type: 'disabled' },
     })
   })
-  assert.equal(requestBody.reasoning_effort, 'none')
-  assert.deepEqual(requestBody.thinking, { type: 'disabled' })
+  assert.equal(requestBody.reasoning_effort, 'low')
+  assert.deepEqual(requestBody.thinking, { type: 'enabled' })
+})
+
+test('Chat Completions keeps GLM-5.3 tool-call history legal and returns reasoning_content', async () => {
+  const bodies: any[] = []
+  await withApi((body) => {
+    bodies.push(body)
+    if (bodies.length === 1) {
+      return {
+        model: body.model,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            content: null,
+            reasoning_content: 'need the research tool',
+            tool_calls: [{ id: 'call_shape', type: 'function', function: { name: 'update_research_application', arguments: '{}' } }],
+          },
+        }],
+      }
+    }
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}', reasoning_content: 'done' } }] }
+  }, async (baseUrl) => {
+    const service = createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    })
+    const first = await service.chat({
+      messages: [{ role: 'user', content: 'shape the app' }],
+      tools: [{ name: 'update_research_application', description: 'Shape.', parameters: { type: 'object' } }],
+    })
+    assert.equal(first.reasoningContent, 'need the research tool')
+    await service.chat({
+      messages: [
+        { role: 'user', content: 'shape the app' },
+        { role: 'assistant', content: '', reasoningContent: first.reasoningContent, toolCalls: first.toolCalls },
+        { role: 'tool', toolCallId: 'call_shape', content: '' },
+      ],
+    })
+  })
+  const followUp = bodies[1]
+  const assistant = followUp.messages.find((message: { role: string }) => message.role === 'assistant')
+  assert.equal(assistant.content, undefined)
+  assert.equal(assistant.reasoning_content, 'need the research tool')
+  assert.equal(assistant.name, undefined)
+  assert.equal(followUp.messages.find((message: { role: string }) => message.role === 'tool').content, '{}')
+  assert.equal(followUp.messages.some((message: { content: unknown }) => message.content === null), false)
+})
+
+test('Chat Completions restores a user turn when GLM history no longer has one', async () => {
+  let requestBody: any
+  await withApi((body) => {
+    requestBody = body
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }
+  }, async (baseUrl) => {
+    await createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    }).chat({
+      messages: [
+        { role: 'system', content: 'runtime' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call-1', name: 'read_runtime_artifact', arguments: {} }] },
+        { role: 'tool', toolCallId: 'call-1', content: '{"ok":true}' },
+      ],
+    })
+  })
+  assert.deepEqual(requestBody.messages.map((message: { role: string }) => message.role), ['system', 'user', 'assistant', 'tool'])
+})
+
+test('Chat Completions keeps GLM-5.3-flash thinking legal and uses low effort by default', async () => {
+  let requestBody: any
+  await withApi((body, path) => {
+    assert.equal(path, '/v1/chat/completions')
+    requestBody = body
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }
+  }, async (baseUrl) => {
+    await createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    }).chat({
+      messages: [{ role: 'user', content: 'Return JSON.' }], responseFormat: 'json', maxTokens: 2000,
+    })
+  })
+  assert.equal(requestBody.max_tokens, 2000)
+  assert.equal(requestBody.reasoning_effort, 'low')
+  assert.deepEqual(requestBody.thinking, { type: 'enabled' })
 })
 
 test('Chat Completions normalizes root JSON-Schema combinators for gpt-6-luna tools', async () => {
@@ -1238,5 +1319,27 @@ test('Chat Completions protocol streams content and tool calls from SSE', async 
       id: 'call_chat', name: 'read_file', arguments: { file_name: 'config.json' },
     }])
     assert.equal(result.usage?.totalTokens, 5)
+  })
+})
+
+test('Chat Completions usage keeps parsed cache fields from the provider response', async () => {
+  await withApi(() => ({
+    model: 'glm-5.3-flash',
+    choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+    usage: {
+      prompt_tokens: 40,
+      completion_tokens: 3,
+      total_tokens: 43,
+      prompt_tokens_details: { cached_tokens: 28 },
+    },
+  }), async (baseUrl) => {
+    const service = createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    })
+    const result = await service.chat({ messages: [{ role: 'user', content: 'cache' }] })
+    assert.equal(result.usage?.inputTokens, 40)
+    assert.equal(result.usage?.cacheReadTokens, 28)
+    assert.equal(result.usage?.parsed?.prompt_tokens, 40)
+    assert.deepEqual(result.usage?.parsed?.prompt_tokens_details, { cached_tokens: 28 })
   })
 })

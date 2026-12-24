@@ -37,14 +37,15 @@ test('actual RuntimeLoop requests drive incremental document layout and preserve
   const reply = (request: Parameters<RuntimeLlm['chat']>[0]) => {
     calls += 1
     const round = calls - Number(submittedNativeEdit) - Number(submittedUnboundEvidence) - Number(submittedStaleHash) - Number(submittedStaleEditBinding)
-    const system = request.messages[0]!.content
-    const binding = JSON.parse(system.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)![0])
-    const session = system.slice(system.indexOf('# Session Context'))
+    const system = request.messages.map(message => message.content).join('\n')
+    const binding = JSON.parse([...system.matchAll(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/g)].at(-1)![0])
+    const contextView = [...request.messages].reverse().find((message) => message.content.includes('# Session Context') && message.content.includes('capybara:context-binding'))?.content ?? system
+    const session = contextView.slice(contextView.lastIndexOf('# Session Context'))
     const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
     const tree = readContextTree(session)
     assert.equal(tree.version, 2)
     const { nodes } = tree
-    const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
+    const state = JSON.parse(system.split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
     if (round === 1) {
       if (submittedUnboundEvidence) {
         assert.deepEqual(request.tools, [])
@@ -209,10 +210,11 @@ test('plan nodes finish with their original committed document edits after rollb
       try {
         calls++
         const round = calls - Number(staleEdit) - Number(wrongReceiptSubmitted)
-        const system = request.messages[0]!.content
-        const binding: RuntimeRequestBinding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
-        const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
-        const session = system.slice(system.indexOf('# Session Context'))
+        const system = request.messages.map(message => message.content).join('\n')
+        const binding: RuntimeRequestBinding = JSON.parse(system.split('\n').filter(line => line.startsWith('{"sessionId":')).at(-1)!)
+        const state = JSON.parse(system.split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
+        const contextView = [...request.messages].reverse().find((message) => message.content.includes('# Session Context') && message.content.includes('capybara:context-binding'))?.content ?? system
+        const session = contextView.slice(contextView.lastIndexOf('# Session Context'))
         const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
         const { nodes } = readContextTree(session)
         const user = [...session.matchAll(/<!-- capybara:candidate-ref data=(\{[^\n]+?\}) -->/g)]
@@ -357,9 +359,11 @@ test('a chapter created in the current run stays addressable on the next bounded
     getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
     async chat(request) {
       calls++
-      const system = request.messages[0]!.content, session = system.slice(system.indexOf('# Session Context'))
-      const binding = JSON.parse(system.split('\n').find(line => line.startsWith('{"sessionId":'))!)
-      const state = JSON.parse(system.split('\n').find(line => line.startsWith('{"taskId":'))!)
+      const system = request.messages.map(message => message.content).join('\n')
+      const contextView = [...request.messages].reverse().find((message) => message.content.includes('# Session Context') && message.content.includes('capybara:context-binding'))?.content ?? system
+      const session = contextView.slice(contextView.lastIndexOf('# Session Context'))
+      const binding = JSON.parse(system.split('\n').filter(line => line.startsWith('{"sessionId":')).at(-1)!)
+      const state = JSON.parse(system.split('\n').filter(line => line.startsWith('{"taskId":')).at(-1)!)
       const context = JSON.parse(session.match(/<!-- capybara:context-binding data=(\{[^\n]+?\}) -->/)![1]!)
       const { nodes } = readContextTree(session)
       const source = nodes.find(node => node.title === '发货材料')

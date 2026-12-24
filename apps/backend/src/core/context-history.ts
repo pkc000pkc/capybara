@@ -148,14 +148,15 @@ export class ContextHistory {
     return structuredClone(this.messages.filter((entry) => ids.has(entry.id)))
   }
 
-  project(restoreArtifactIds?: ReadonlySet<string>): LlmMessage[] {
+  project(restoreArtifactIds?: ReadonlySet<string>, coveredThrough = this.coverage.coveredThrough): LlmMessage[] {
     const retained = new Set(this.coverage.retainedMessageIds)
     if (restoreArtifactIds?.size) {
       for (const message of this.messages) {
         if (message.sourceArtifactId && restoreArtifactIds.has(message.sourceArtifactId)) retained.add(message.id)
       }
     }
-    const groups = this.groups().filter((group) => group.lastSequence > this.coverage.coveredThrough
+    const boundary = Math.max(this.coverage.coveredThrough, coveredThrough)
+    const groups = this.groups().filter((group) => group.lastSequence > boundary
       || group.messageIds.some((id) => retained.has(id)))
     const ids = new Set(groups.flatMap((group) => group.messageIds))
     return this.messages.filter((entry) => ids.has(entry.id)).map((entry) => structuredClone(entry.message))
