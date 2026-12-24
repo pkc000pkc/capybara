@@ -687,6 +687,61 @@ test('an application callback writes the result back to the page and to context,
   }
 })
 
+test('default context organization continues after the research tool result', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(request)
+      const last = request.messages.at(-1)
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-with-default-organization')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+    applicationHost: async () => ({ ok: true, action: 'status' }),
+    browserHost: async () => ({ ok: true }),
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 20_000, 'default organization research run did not settle')
+    const instruction = `研究目标已写入项目（修订 1）：研究 000682 近一个月量价，下跌时在页面标注下跌\n请调用 update_research_application，根据这个目标创建或更新行情应用：调整页面和规则，让应用自己拉数、分析并写出可读页面。不要只重复运行固定模板。约定要写入项目上下文。我从应用页面看结果。\n${'请继续按这个研究目标维护应用页面。'.repeat(150)}`
+    loop.validate(chatCommand('research-session', instruction, 'research-default-organization'))
+    loop.execute(chatCommand('research-session', instruction, 'research-default-organization'), 1)
+    await settled
+    assert.equal(loop.exportState().snapshot.run.status === 'failed', false, loop.exportState().snapshot.run.failure?.message ?? 'research run failed')
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /000682/)
+    assert.equal(requests.length >= 2, true)
+    const firstEstimate = Math.ceil(JSON.stringify({ messages: requests[0]!.messages, tools: requests[0]!.tools ?? [] }).length / 4)
+    assert.equal(firstEstimate <= 13_872, true, `first request used ${firstEstimate} tokens`)
+    const followUp = requests[1]!
+    const estimated = Math.ceil(JSON.stringify({ messages: followUp.messages, tools: followUp.tools ?? [] }).length / 4)
+    assert.equal(estimated <= 14_000, true, `follow-up request used ${estimated} tokens`)
+    assert.equal(followUp.messages.some((message) => message.role === 'user' && message.content.includes('研究目标已写入项目')), true)
+    assert.equal(followUp.messages.some((message) => message.role === 'tool'), true)
+    assert.match(followUp.messages[0]?.content ?? '', /context projection truncated|下跌时在页面标注下跌|研究目标/)
+    const storedTool = loop.exportState().contextHistory?.messages.find((entry) => entry.message.role === 'tool')
+    assert.match(storedTool?.message.content ?? '', /下跌时在页面标注下跌/)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a research callback settles when finish omits completionCheck after the writeback', { timeout: 30_000 }, async () => {
   await assertCallbackSettles((request, binding) => ({
     provider: 'custom',

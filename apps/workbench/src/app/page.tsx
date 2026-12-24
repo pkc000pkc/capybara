@@ -382,6 +382,7 @@ export default function WorkbenchPage() {
   const [browserSessionError, setBrowserSessionError] = useState<string | null>(null);
   const [applicationLayout, setApplicationLayoutState] = useState<'side' | 'full'>('side');
   const [marketResearchBusy, setMarketResearchBusy] = useState(false);
+  const submittingResearchGoal = useRef(false);
   const applicationRestoreGeneration = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -1592,6 +1593,7 @@ export default function WorkbenchPage() {
   }
 
   async function submitResearchGoal() {
+    if (submittingResearchGoal.current) return;
     const bridge = window.capybaraDesktop;
     const statement = researchGoalText.trim();
     if (!bridge || !opaqueDirectoryRef) {
@@ -1602,6 +1604,7 @@ export default function WorkbenchPage() {
       setRuntimeError("请用自然语言写下研究目标");
       return;
     }
+    submittingResearchGoal.current = true;
     setMarketResearchBusy(true);
     setRuntimeError(null);
     try {
@@ -1630,6 +1633,7 @@ export default function WorkbenchPage() {
     } catch (error) {
       setRuntimeError(error instanceof Error ? error.message : "研究目标没有交给 Agent");
     } finally {
+      submittingResearchGoal.current = false;
       setMarketResearchBusy(false);
     }
   }

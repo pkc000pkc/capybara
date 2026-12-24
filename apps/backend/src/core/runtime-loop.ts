@@ -5284,9 +5284,13 @@ export class RuntimeLoop extends Loop {
     const maxTokens = Math.max(0, availableTokens - 512)
     if (this.contextOrganization.enabled) {
       const complete = [system, ...groups.flat()]
-      if (this.estimatedModelInputTokens(complete, tools) > organizationMaxTokens) throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
+      if (this.estimatedModelInputTokens(complete, tools) <= organizationMaxTokens) return complete
+      // Keep the stored observations. Only the outbound request is compacted so
+      // the next model step can continue inside the default input budget.
+      const fitted = this.fitOrganizedModelMessages(system, groups.flat(), tools, organizationMaxTokens)
+      if (this.estimatedModelInputTokens(fitted, tools) <= organizationMaxTokens) return fitted
+      throw new RuntimeStageError('runtime', 'CONTEXT_UNCOVERED_HISTORY_BUDGET', 'uncovered history and protected instructions do not fit; original observations are retained', false,
         { estimatedInputTokens: this.estimatedModelInputTokens(complete, tools), maxTokens: organizationMaxTokens, systemTokens: this.estimatedModelInputTokens([system], []), historyTokens: this.estimatedModelInputTokens(groups.flat(), []), schemaTokens: this.estimatedModelInputTokens([], tools) })
-      return complete
     }
     let boundedSystem = system
     if (this.estimatedModelInputTokens([boundedSystem], tools) > maxTokens) {
@@ -5364,6 +5368,36 @@ export class RuntimeLoop extends Loop {
       const latest = latestToolIndex()
       view = view.map((message, index) => index >= latest && latest >= 0 ? this.compactOutboundToolMessage(message) : message)
     }
+    if (!fits()) {
+      view = view.map((message) => message.role === 'assistant' && message.reasoningContent
+        ? { ...message, reasoningContent: message.reasoningContent.slice(0, 240) }
+        : message)
+    }
+    if (!fits()) {
+      const overflow = this.estimatedModelInputTokens([boundedSystem, ...view], tools) - maxTokens
+      const maxCharacters = Math.max(512, boundedSystem.content.length - overflow * 4)
+      if (maxCharacters < boundedSystem.content.length) {
+        const headCharacters = Math.floor(maxCharacters * 0.65)
+        const tailCharacters = Math.max(0, maxCharacters - headCharacters)
+        boundedSystem = {
+          ...boundedSystem,
+          content: `${boundedSystem.content.slice(0, headCharacters)}\n\n[context projection truncated]\n\n${tailCharacters > 0 ? boundedSystem.content.slice(-tailCharacters) : ''}`,
+        }
+      }
+    }
+    return [boundedSystem, ...view]
+  }
+
+  /** Shrink tool bodies and the protected system prompt for one outbound request. */
+  private fitOrganizedModelMessages(
+    system: LlmMessage,
+    history: readonly LlmMessage[],
+    tools: readonly LlmToolDefinition[],
+    maxTokens: number,
+  ): LlmMessage[] {
+    let boundedSystem = system
+    let view = history.map((message) => this.compactOutboundToolMessage(message))
+    const fits = () => this.estimatedModelInputTokens([boundedSystem, ...view], tools) <= maxTokens
     if (!fits()) {
       view = view.map((message) => message.role === 'assistant' && message.reasoningContent
         ? { ...message, reasoningContent: message.reasoningContent.slice(0, 240) }
