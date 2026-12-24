@@ -140,7 +140,7 @@ import {
   isObject,
   type ModelOutput,
   ModelOutputStream,
-  parseModelOutput, isStructuredReplyDraft,
+  parseModelOutput, isStructuredReplyDraft, retainLatestUserTurn,
   renderFileQuotes,
   runtimeCacheMessages,
   textDiff,
@@ -5308,7 +5308,24 @@ export class RuntimeLoop extends Loop {
       if (this.estimatedModelInputTokens([boundedSystem, ...candidate], tools) > maxTokens) break
       selected.unshift(...group)
     }
-    return [boundedSystem, ...selected]
+    // Dropping the oldest group can remove the only user turn. GLM then
+    // rejects the next request as illegal messages (HTTP 400 / 1214).
+    const retained = retainLatestUserTurn(history, selected)
+    if (retained.length === selected.length) return [boundedSystem, ...retained]
+    const user = retained[0]!
+    let tail = retained.slice(1)
+    while (tail.length > 0 && this.estimatedModelInputTokens([boundedSystem, user, ...tail], tools) > maxTokens) {
+      const first = tail[0]
+      if (first?.role === 'assistant' && (first.toolCalls?.length ?? 0) > 0) {
+        let drop = 1
+        while (tail[drop]?.role === 'tool') drop += 1
+        if (drop >= tail.length) break
+        tail = tail.slice(drop)
+        continue
+      }
+      tail = tail.slice(1)
+    }
+    return [boundedSystem, user, ...tail]
   }
 
   /** A reference already present verbatim in the active Skill needs one body.
@@ -9974,10 +9991,11 @@ export class RuntimeLoop extends Loop {
       this.maxMessages - (system ? 1 : 0),
       0,
     )
+    const recent = conversationLimit > 0 ? conversation.slice(-conversationLimit) : []
     return discardOrphanToolMessages([
       ...(system ? [system] : []),
       ...(summary ? [summary] : []),
-      ...(conversationLimit > 0 ? conversation.slice(-conversationLimit) : []),
+      ...retainLatestUserTurn(conversation, recent),
     ])
   }
 

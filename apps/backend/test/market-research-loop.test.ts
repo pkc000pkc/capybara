@@ -301,6 +301,69 @@ test('a GLM-style finish can settle after citing tool receipts as evidence', { t
   }
 })
 
+test('bounded research tool rounds keep a user message for GLM', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  const requests: LlmChatRequest[] = []
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      requests.push(request)
+      assert.equal(request.messages.some((message) => message.role === 'user' && message.content.trim()), true)
+      if (requests.length <= 4) {
+        return toolCall('update_research_application', {
+          goal: '研究 000682 近一个月量价',
+          agreements: ['下跌时在页面标注下跌'],
+        }, `shape-keep-user-${requests.length}`)
+      }
+      const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+      assert.ok(match)
+      const binding = JSON.parse(match[0]) as RuntimeRequestBinding
+      return {
+        provider: 'custom',
+        model: 'glm-5.3-flash',
+        finishReason: 'stop',
+        raw: {},
+        text: JSON.stringify({
+          envelopeVersion: 2,
+          binding,
+          decision: 'finish',
+          userMessage: '已按约定更新行情应用页面。',
+          actions: [],
+          planProposal: null,
+          candidateDiffs: [],
+          evidenceRequests: [],
+          uncertainties: [],
+          waitSpec: null,
+          completionCheck: { taskId: binding.taskId, requiredEvidenceRefs: [], requiredActions: [], unresolvedUncertaintyIds: [], summary: '应用已写出页面' },
+        }),
+      }
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 15_000, 'bounded research run dropped the user turn')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-keep-user-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-keep-user-message'), 1)
+    await settled
+    assert.ok(requests.length >= 5)
+    assert.equal(requests.every((request) => request.messages.some((message) => message.role === 'user')), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a later agent turn remembers the agreement and the application page follows it', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)

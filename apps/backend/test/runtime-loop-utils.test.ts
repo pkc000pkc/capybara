@@ -8,6 +8,7 @@ import {
   emptyRuntimeCache,
   ModelOutputStream,
   parseModelOutput,
+  retainLatestUserTurn,
   textDiff,
 } from '#core/runtime-loop-utils'
 import { CommandError, type RuntimeVariables } from '#protocol/runtime-protocol'
@@ -197,6 +198,17 @@ test('runtime utility validates cache shape and parses model output', () => {
     },
   })), /uncertainty ids must be unique/)
   assert.throws(() => parseModelOutput('{"status":"completed","content":""}'))
+})
+
+test('retainLatestUserTurn restores the dropped user message after history bounding', () => {
+  const history = [
+    { role: 'user' as const, content: '研究 000682' },
+    { role: 'assistant' as const, content: '', toolCalls: [{ id: 'call-1', name: 'update_research_application', arguments: {} }] },
+    { role: 'tool' as const, toolCallId: 'call-1', content: '{"ok":true}' },
+  ]
+  const selected = history.slice(1)
+  assert.deepEqual(retainLatestUserTurn(history, selected).map((message) => message.role), ['user', 'assistant', 'tool'])
+  assert.equal(retainLatestUserTurn(history, history)[0]?.content, '研究 000682')
 })
 
 test('parseModelOutput accepts a GLM finish object that starts with binding', () => {

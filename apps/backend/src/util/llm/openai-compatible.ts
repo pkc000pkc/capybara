@@ -852,6 +852,9 @@ interface ChatCompletionChunk {
         function?: { name?: string; arguments?: string }
       }>
     }
+    message?: {
+      reasoning_content?: string | null
+    }
   }>
   usage?: OpenAiResponse['usage']
 }
@@ -1045,6 +1048,10 @@ function chatMessages(messages: LlmChatRequest['messages'], ensureJsonInstructio
       ...toolCalls,
     }
   })
+  if (glm && !mapped.some((message) => (message as { role?: unknown }).role === 'user')) {
+    const systemIndex = mapped.findIndex((message) => (message as { role?: unknown }).role === 'system')
+    mapped.splice(systemIndex + 1, 0, { role: 'user', content: 'Continue the current task from the visible tool results.' })
+  }
   if (!ensureJsonInstruction) return mapped
   const instruction = 'Return exactly one valid JSON object when a structured response is requested.'
   const systemIndex = mapped.findIndex((message) => (message as { role?: unknown }).role === 'system')
@@ -1335,9 +1342,10 @@ export class OpenAiCompatibleProvider implements LlmProvider {
           if (typeof delta === 'string' && delta) {
             state.text += delta
           }
-          const reasoningDelta = choice?.delta?.reasoning_content
+          const reasoningDelta = choice?.delta?.reasoning_content ?? choice?.message?.reasoning_content
           if (typeof reasoningDelta === 'string' && reasoningDelta) {
-            state.reasoningContent += reasoningDelta
+            if (choice?.delta?.reasoning_content) state.reasoningContent += reasoningDelta
+            else if (!state.reasoningContent) state.reasoningContent = reasoningDelta
           }
           for (const part of choice?.delta?.tool_calls ?? []) {
             const index = part.index ?? 0

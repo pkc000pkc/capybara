@@ -1091,6 +1091,25 @@ test('Chat Completions keeps GLM-5.3 tool-call history legal and returns reasoni
   assert.equal(followUp.messages.some((message: { content: unknown }) => message.content === null), false)
 })
 
+test('Chat Completions restores a user turn when GLM history no longer has one', async () => {
+  let requestBody: any
+  await withApi((body) => {
+    requestBody = body
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }
+  }, async (baseUrl) => {
+    await createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    }).chat({
+      messages: [
+        { role: 'system', content: 'runtime' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call-1', name: 'read_runtime_artifact', arguments: {} }] },
+        { role: 'tool', toolCallId: 'call-1', content: '{"ok":true}' },
+      ],
+    })
+  })
+  assert.deepEqual(requestBody.messages.map((message: { role: string }) => message.role), ['system', 'user', 'assistant', 'tool'])
+})
+
 test('Chat Completions keeps GLM-5.3-flash thinking legal and uses low effort by default', async () => {
   let requestBody: any
   await withApi((body, path) => {

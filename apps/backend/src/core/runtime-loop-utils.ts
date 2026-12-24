@@ -372,6 +372,14 @@ function coercePartialControlEnvelopeV2(value: Record<string, unknown>): Record<
   return next
 }
 
+/** Keep the latest user turn when token bounding drops the oldest history groups.
+ * GLM rejects a chat request whose messages contain no user role. */
+export function retainLatestUserTurn(history: readonly LlmMessage[], selected: readonly LlmMessage[]): LlmMessage[] {
+  if (selected.some((message) => message.role === 'user' && message.content.trim())) return [...selected]
+  const latestUser = [...history].reverse().find((message) => message.role === 'user' && message.content.trim())
+  return latestUser ? [latestUser, ...selected] : [...selected]
+}
+
 /** An unwrapped answer may be retained for repair. It has no control authority. */
 export function isStructuredReplyDraft(text: string): boolean {
   try {
