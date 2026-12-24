@@ -319,18 +319,36 @@ export function researchContextBody(goal: ResearchGoal, run?: Pick<ResearchAppli
   ].join('\n')
 }
 
+export function declineDays(bars: readonly DailyBar[]): Array<{ date: string; previousClose: number; close: number }> {
+  const days: Array<{ date: string; previousClose: number; close: number }> = []
+  for (let index = 1; index < bars.length; index += 1) {
+    const previous = bars[index - 1]!
+    const current = bars[index]!
+    if (Number.isFinite(previous.close) && Number.isFinite(current.close) && current.close < previous.close) {
+      days.push({ date: current.date, previousClose: previous.close, close: current.close })
+    }
+  }
+  return days
+}
+
+export function researchAgreementClauses(statement: string): string[] {
+  return statement.split(/[，,。；;\n]/u).map((part) => part.trim()).filter((part) => /下跌时|约定/u.test(part))
+}
+
 export function analyzeResearchSeries(input: {
   ticker?: string
   bars: DailyBar[]
   rules: readonly string[]
   agreements: readonly string[]
-}): { summary: string; metrics: Record<string, number | string>; recommendation: PythonAnalysisResult['recommendation']; sections: string[] } {
+  goalStatement?: string
+}): { summary: string; metrics: Record<string, number | string>; recommendation: PythonAnalysisResult['recommendation']; sections: string[]; declineDays: Array<{ date: string; previousClose: number; close: number }> } {
   const closes = input.bars.map((bar) => bar.close).filter((value) => Number.isFinite(value))
   const volumes = input.bars.map((bar) => bar.volume).filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
   const periodReturn = closes.length >= 2 && closes[0] !== 0 ? (closes.at(-1)! - closes[0]!) / closes[0]! : undefined
   const volumeChange = volumes.length >= 2 && volumes[0] !== 0 ? (volumes.at(-1)! - volumes[0]!) / volumes[0]! : undefined
-  const sections = behaviorSections(input.rules, input.agreements)
-  const declining = periodReturn !== undefined && periodReturn < 0
+  const sections = behaviorSections(input.rules, [...input.agreements, input.goalStatement ?? ''])
+  const markedDeclines = declineDays(input.bars)
+  const declining = markedDeclines.length > 0 || (periodReturn !== undefined && periodReturn < 0)
   const stance: PythonAnalysisResult['recommendation']['stance'] = input.bars.length === 0
     ? 'insufficient_evidence'
     : sections.includes('decline') && declining
@@ -344,11 +362,17 @@ export function analyzeResearchSeries(input: {
     periodReturn === undefined ? '日线不足以计算区间涨跌。' : `区间涨跌 ${metrics.periodReturn}。`,
   ]
   if (sections.includes('volume')) rationale.push(volumeChange === undefined ? '约定要求关注成交量，但序列里没有可比较的成交量。' : `约定要求关注成交量，区间成交量变化 ${metrics.volumeChange}。`)
-  if (sections.includes('decline')) rationale.push(declining ? '约定要求下跌时在页面标注下跌。' : '约定要求下跌时标注，本段没有下跌。')
+  if (sections.includes('decline')) {
+    rationale.push(markedDeclines.length
+      ? `约定要求下跌时在页面标注下跌。下跌日：${markedDeclines.map((day) => `${day.date} 收盘 ${day.close}，低于前收 ${day.previousClose}`).join('；')}。`
+      : declining ? '约定要求下跌时在页面标注下跌。' : '约定要求下跌时标注，本段没有下跌。')
+  }
+  if (markedDeclines.length) metrics.declineDays = markedDeclines.length
   return {
     summary: rationale.join(''),
     metrics,
     sections,
+    declineDays: markedDeclines,
     recommendation: {
       disposition: 'for_review',
       stance,
@@ -370,6 +394,7 @@ export function renderResearchPage(input: {
     bars: input.bars,
     rules: input.application.rules,
     agreements: input.goal.agreements.map((item) => item.text),
+    goalStatement: input.goal.statement,
   })
   const requested = new Set(input.application.pages.flatMap((page) => page.sections))
   const rows = input.bars.slice(-30).map((bar) => `<tr><td>${escapeHtml(bar.date)}</td><td>${bar.open}</td><td>${bar.high}</td><td>${bar.low}</td><td>${bar.close}</td><td>${bar.volume ?? ''}</td></tr>`).join('')
@@ -379,7 +404,7 @@ export function renderResearchPage(input: {
     ? `<section id="section-volume" class="card"><h2>成交量</h2><p>${escapeHtml(analysis.metrics.volumeChange ?? '没有可比较的成交量')}</p></section>`
     : ''
   const declineBlock = requested.has('decline') || analysis.sections.includes('decline')
-    ? `<section id="section-decline" class="card"><h2>下跌标注</h2><p>${analysis.recommendation.stance === 'negative' ? '下跌' : '本段未标注下跌'}</p></section>`
+    ? `<section id="section-decline" class="card"><h2>下跌标注</h2><p>${analysis.declineDays.length ? '下跌' : analysis.recommendation.stance === 'negative' ? '下跌' : '本段未标注下跌'}</p>${analysis.declineDays.length ? `<ul>${analysis.declineDays.map((day) => `<li>${escapeHtml(day.date)} 收盘 ${day.close}，低于前收 ${day.previousClose}</li>`).join('')}</ul>` : ''}</section>`
     : ''
   const missing = input.run.missing.length ? `<p class="missing">待处理：${escapeHtml(input.run.missing.join('、'))}</p>` : ''
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(input.application.name)}</title><style>body{font-family:Segoe UI,Microsoft YaHei,sans-serif;margin:0;background:#eef3f3;color:#18383e}main{max-width:980px;margin:0 auto;padding:28px}header,.card{background:#fff;border:1px solid #d5e1e2;border-radius:10px;padding:18px;margin-bottom:14px}h1{margin:4px 0;font-size:26px}.eyebrow{color:#0c766e;font-size:12px;font-weight:700}.muted{color:#6d7c80;font-size:12px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:6px;border-bottom:1px solid #edf1f1;text-align:right}td:first-child,th:first-child{text-align:left}button{margin:0 8px 8px 0;padding:8px 12px;border-radius:8px;border:1px solid #0c766e;background:#0c766e;color:#fff;cursor:pointer}textarea{width:100%;min-height:72px;box-sizing:border-box}#agent-status{min-height:1.2em}</style></head><body data-app="${MARKET_RESEARCH_APP_ID}" data-goal-revision="${input.goal.revision}" data-version="${escapeHtml(input.application.versionId)}"><main><header><div class="eyebrow">项目应用 · ${escapeHtml(input.application.versionId)} · 应用自行产出</div><h1>${escapeHtml(input.application.name)}</h1><p>${escapeHtml(input.goal.statement)}</p><p class="muted">人从这一页看结果。聊天只负责调整目标。</p></header><section id="section-goal" class="card"><h2>研究目标</h2><p data-goal>${escapeHtml(input.goal.statement)}</p>${input.goal.ticker ? `<p>标的 ${escapeHtml(input.goal.ticker)}</p>` : '<p>尚未指定证券代码</p>'}${missing}</section><section id="section-agreements" class="card"><h2>约定</h2><ul>${agreements}</ul></section><section id="section-summary" class="card"><h2>分析</h2><p data-summary>${escapeHtml(input.run.summary)}</p><p>立场：${escapeHtml(analysis.recommendation.stance)}（待人工复核）</p><ul>${input.application.pages.length ? pages : ''}</ul></section>${volumeBlock}${declineBlock}<section id="section-data" class="card"><h2>日线</h2>${rows ? `<table><thead><tr><th>日期</th><th>开盘</th><th>最高</th><th>最低</th><th>收盘</th><th>成交量</th></tr></thead><tbody>${rows}</tbody></table>` : '<p>这一轮没有写入日线。</p>'}</section><section class="card"><h2>交给应用 / 呼叫 Agent</h2><p class="muted">下面的动作由应用页面发起，不是宿主上的一次性研究按钮。</p><button type="button" id="run-again">再跑一轮</button><button type="button" id="call-missing">缺数据，呼叫 Agent</button><button type="button" id="call-rule">要改规则，呼叫 Agent</button><button type="button" id="call-again">请 Agent 再分析</button><textarea id="call-text" placeholder="补充要 Agent 处理的说明"></textarea><p id="agent-status"></p></section></main><script>const status=document.querySelector('#agent-status');async function readState(){const response=await fetch('/api/state',{cache:'no-store'});return response.ok?response.json():{}}async function post(url,body){status.textContent='处理中…';const before=await readState();const response=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const payload=await response.json().catch(()=>({}));if(!response.ok){status.textContent=payload.error||('请求失败 '+response.status);return}if(url.endsWith('/api/run')){location.reload();return}status.textContent=payload.detail||(payload.started?'Agent 运行已启动':'应用已记下请求');if(!url.endsWith('/api/call-agent'))return;const started=Date.now();while(Date.now()-started<30000){await new Promise((resolve)=>setTimeout(resolve,400));const state=await readState();if(state&&(state.goal?.revision!==before.goal?.revision||state.latest?.runId!==before.latest?.runId||state.application?.versionId!==before.application?.versionId)){location.reload();return}}status.textContent=(payload.detail||'Agent 运行已启动')+'。页面还没有看到写回结果，请稍后刷新。'}</script><script>document.querySelector('#run-again').onclick=()=>post('/api/run',{trigger:'application'});document.querySelector('#call-missing').onclick=()=>post('/api/call-agent',{kind:'missing_data',text:document.querySelector('#call-text').value||'缺少完成这一页所需的数据'});document.querySelector('#call-rule').onclick=()=>post('/api/call-agent',{kind:'rule_change',text:document.querySelector('#call-text').value||'请按页面说明调整研究规则'});document.querySelector('#call-again').onclick=()=>post('/api/call-agent',{kind:'reanalyze',text:document.querySelector('#call-text').value||'请按当前约定再分析一次'});</script></body></html>`
@@ -516,6 +541,7 @@ export class MarketResearchApplication {
       bars,
       rules: application.rules,
       agreements: goal.agreements.map((item) => item.text),
+      goalStatement: goal.statement,
     })
     const runId = `run:${randomUUID()}`
     const pagePath = path.join(directoryFor(this.projectPath), 'pages', 'index.html')
@@ -697,7 +723,7 @@ export function researchAgentInstruction(request: ResearchAgentRequest): string 
   const goal = request.goal
   return [
     '应用回叫 Agent。这是一次真实运行，不要只回复已收到。',
-    '请根据请求调整持久的研究目标或应用规则，调用 update_research_application 创建或更新行情应用，让应用自己拉数、分析并写出页面，并把约定写入项目上下文。',
+    '请根据请求调整持久的研究目标或应用规则，调用 update_research_application 创建或更新行情应用，让应用自己拉数、分析并写出页面，并把约定写入项目上下文。页面请求已经写在下面，不要再请人复述页面说明。',
     `回叫类型：${request.kind}`,
     `应用请求：${request.text}`,
     goal ? `当前研究目标（修订 ${goal.revision}）：${goal.statement}` : '当前还没有研究目标。',

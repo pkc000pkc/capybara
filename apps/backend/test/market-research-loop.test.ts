@@ -9,6 +9,7 @@ import { ContextDocumentEngine } from '#core/context-document-engine'
 import {
   addResearchAgreement,
   analyzeResearchSeries,
+  declineDays,
   closeMarketResearchApplications,
   loadResearchGoal,
   MarketResearchApplication,
@@ -905,6 +906,156 @@ test('research continues after organization commits entries that do not fit the 
   }
 })
 
+test('decline days are marked even when the period finishes higher', async () => {
+  const bars = [
+    { date: '2026-11-01', open: 10, high: 10, low: 9, close: 10, volume: 100 },
+    { date: '2026-11-02', open: 10, high: 10, low: 8, close: 9, volume: 120 },
+    { date: '2026-11-03', open: 9, high: 12, low: 9, close: 11, volume: 140 },
+  ]
+  assert.deepEqual(declineDays(bars).map((day) => day.date), ['2026-11-02'])
+  const analysis = analyzeResearchSeries({
+    ticker: '000682',
+    bars,
+    rules: [],
+    agreements: [],
+    goalStatement: '研究 000682 近一个月量价，下跌时在页面标注下跌',
+  })
+  assert.equal(analysis.recommendation.stance, 'negative')
+  assert.match(analysis.summary, /2026-11-02/)
+  assert.equal(analysis.summary.includes('本段没有下跌'), false)
+})
+
+test('a rejected research evidence diff still stores the goal agreement and finishes', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let loop: RuntimeLoop
+  let proposedEvidenceDiff = false
+  let sawEvidenceRejection = false
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const rendered = request.messages.map((message) => message.content).join('\n')
+      if (rendered.includes('EVIDENCE_NOT_FOUND') || rendered.includes('EVIDENCE_NOT_BOUND')) sawEvidenceRejection = true
+      if (proposedEvidenceDiff) return ask(request)
+      if (last?.role === 'tool') {
+        proposedEvidenceDiff = true
+        const projection = loop.exportState().contextDocumentProjections?.at(-1)
+        const candidateId = loop.exportState().contextDocument?.candidates.find((candidate) => candidate.evidenceRefs.length > 0 && (!projection?.[1]?.sourceCandidateIds?.length || projection[1].sourceCandidateIds.includes(candidate.id)))?.id
+        assert.ok(candidateId, JSON.stringify({ projection: projection?.[1]?.sourceCandidateIds, candidates: loop.exportState().contextDocument?.candidates.map((candidate) => candidate.id) }))
+        return unboundResearchEvidenceDiff(request, candidateId)
+      }
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价，下跌时在页面标注下跌',
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-without-agreement-list')
+    },
+  }
+  loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const settled = waitForRun(loop, 20_000, 'evidence rejection did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-evidence-rejection'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-evidence-rejection'), 1)
+    await settled
+    assert.equal(sawEvidenceRejection, true)
+    assert.equal(loop.exportState().snapshot.run.failure?.code === 'EVIDENCE_NOT_FOUND', false)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text.includes('下跌时在页面标注下跌')), true)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /下跌时在页面标注下跌/)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /下跌/)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('a rule change callback updates the application instead of asking the human to restate the page', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let sawRestateRepair = false
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      const rendered = request.messages.map((message) => message.content).join('\n')
+      if (/应用回叫|回叫类型/.test(rendered) && last?.role !== 'tool') {
+        if (rendered.includes('Do not ask the human to restate')) {
+          sawRestateRepair = true
+          return toolCall('update_research_application', {
+            agreements: ['回调后在页面写明已处理'],
+            rules: ['回调后重新分析'],
+            pages: [{ page_id: 'home', title: '回调后的研究页', sections: ['goal', 'agreements', 'summary', 'data'] }],
+          }, 'callback-shape-after-restate')
+        }
+        const match = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+        assert.ok(match)
+        const binding = JSON.parse(match[0]) as RuntimeRequestBinding
+        return {
+          provider: 'custom', model: 'loop-test', finishReason: 'stop', raw: {},
+          text: JSON.stringify({
+            envelopeVersion: 2, binding, decision: 'ask_user',
+            userMessage: '应用页面要求的规则调整具体是什么？请粘贴页面说明原文或要点，以便我更新研究规则并写入项目上下文。',
+            actions: [{ kind: 'ask_user', question: '请粘贴页面说明原文', blockingTaskIds: [binding.taskId] }],
+            planProposal: null, candidateDiffs: [], evidenceRequests: [], uncertainties: [], waitSpec: null, completionCheck: null,
+          }),
+        }
+      }
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-before-callback')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-before-restate'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-before-restate'), 1)
+    await first
+    const pageUrl = JSON.parse(fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json'), 'utf8')) as { pageUrl?: string }
+    assert.equal(typeof pageUrl.pageUrl, 'string')
+    const response = await fetch(`${pageUrl.pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    await waitFor('callback page was not updated', 15_000, async () => {
+      const html = fs.existsSync(researchPagePath(project)) ? fs.readFileSync(researchPagePath(project), 'utf8') : ''
+      return html.includes('回调后在页面写明已处理') ? html : undefined
+    })
+    assert.equal(sawRestateRepair, true)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /回调后在页面写明已处理/)
+    assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /回调后在页面写明已处理/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text === '回调后在页面写明已处理'), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a research page without a title still writes the application page', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)
@@ -1401,6 +1552,46 @@ test('a live GLM turn can shape the research application and remember the agreem
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
+
+function unboundResearchEvidenceDiff(request: LlmChatRequest, candidateId: string): LlmChatResponse {
+  const rendered = request.messages.map((message) => message.content).join('\n')
+  const bindingMatch = request.messages[0]?.content.match(/\{"sessionId":"[^"]+","runId":"[^"]+","requestId":"[^"]+","taskId":"[^"]+","stateRevision":\d+\}/)
+  assert.ok(bindingMatch)
+  const project = [...rendered.matchAll(/<!-- capybara:context-binding data=(\{.*?\}) -->/g)]
+    .map((match) => JSON.parse(match[1]!) as { scope?: string; documentId: string; baseRevision: number; projectionId: string; projectionHash: string })
+    .find((item) => item.scope === 'session')
+  assert.ok(project)
+  return {
+    provider: 'custom',
+    model: 'loop-test',
+    finishReason: 'stop',
+    raw: {},
+    text: JSON.stringify({
+      envelopeVersion: 2,
+      binding: JSON.parse(bindingMatch[0]),
+      decision: 'propose_diff',
+      userMessage: '把研究约定写入项目上下文。',
+      actions: [],
+      planProposal: null,
+      candidateDiffs: [{
+        scope: 'session',
+        documentId: project.documentId,
+        baseRevision: project.baseRevision,
+        projectionId: project.projectionId,
+        projectionHash: project.projectionHash,
+        target: { section: 'information', headingPath: ['行情研究约定'] },
+        operation: 'add_entry',
+        payload: { body: '下跌时在页面标注下跌', evidenceRefs: ['evidence-not-on-this-candidate'] },
+        candidateId,
+        idempotencyKey: 'research-evidence-not-bound',
+      }],
+      evidenceRequests: [],
+      uncertainties: [],
+      waitSpec: null,
+      completionCheck: null,
+    }),
+  }
+}
 
 function outOfScopeResearchDiff(request: LlmChatRequest, body: string): LlmChatResponse {
   const rendered = request.messages.map((message) => message.content).join('\n')

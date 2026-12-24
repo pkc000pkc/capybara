@@ -98,6 +98,7 @@ import {
   marketResearchApplicationFor,
   rememberResearchContextEntry,
   researchAgentInstruction,
+  researchAgreementClauses,
   researchContextBody,
   researchContextEntryId,
   setResearchGoal,
@@ -6637,6 +6638,15 @@ export class RuntimeLoop extends Loop {
         this.createArtifact('context-diff', 'Accepted plan resumed', { planRevision: this.taskControl.planRevision,
           stateRevision: this.taskControl.stateRevision, requestId: requestBinding.requestId }, correlationId)
       }
+      if (output.envelope.decision === 'ask_user' && this.researchCallbackAsksToRestatePage([
+        output.envelope.actions.find((action) => action.kind === 'ask_user')?.question,
+        output.content,
+      ].filter((item) => typeof item === 'string').join('\n'))) {
+        step.detail = { ...step.detail, controlRejection: 'RUNTIME_RESEARCH_CALLBACK_RESTATE' }
+        if (this.retryInvalidModelOutput(step, correlationId, 3, responseArtifact.id, '',
+          'The application callback already includes the page request. Do not ask the human to restate it. Call update_research_application, write the page and the project context, then finish.')) return
+        throw new RuntimeStageError('model_protocol', 'RUNTIME_RESEARCH_CALLBACK_RESTATE', 'research callback asked the human to restate the page', true)
+      }
       if (output.envelope.decision === 'ask_user') {
         const execution = capabilityProjection.execution
         const targets = source?.actions.find(action => action.kind === 'ask_user')?.blockingTaskIds ?? [this.taskControl.taskId]
@@ -6949,8 +6959,14 @@ export class RuntimeLoop extends Loop {
         if (!recoveredResearchDelivery && source?.decision === 'propose_diff' && (code === 'EVIDENCE_NOT_BOUND' || code === 'EVIDENCE_NOT_FOUND')) {
           step.detail = { ...step.detail, controlRejection: code }
           if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, '',
-            `Document edit rejected (${code}). No change was applied. For each proposed edit, use only evidence IDs on its own candidate-ref. Split independent source claims into separate edits and bind each to its actual candidate. Copy the current request and document bindings. Preserve previously applied work.`, true, true)) return
-          throw new RuntimeStageError('model_protocol', code, 'document diff evidence does not belong to its candidate', true)
+            `Document edit rejected (${code}). No change was applied. For each proposed edit, use only evidence IDs on its own candidate-ref. Split independent source claims into separate edits and bind each to its actual candidate. Copy the current request and document bindings. Preserve previously applied work. If this research run already wrote the application page, store the goal agreement with update_research_application and finish.`, true, true)) return
+          const settled = this.recoverResearchEvidenceRejection(requestBinding)
+          if (settled?.envelope) {
+            output = settled
+            recoveredResearchDelivery = true
+          } else {
+            throw new RuntimeStageError('model_protocol', code, 'document diff evidence does not belong to its candidate', true)
+          }
         }
         if (!recoveredResearchDelivery) {
           const staleBinding = ['RUNTIME_ENVELOPE_DOCUMENT_MISMATCH', 'PROJECTION_NOT_PUBLISHED', 'PROJECTION_BINDING_CONFLICT',
@@ -8512,6 +8528,55 @@ export class RuntimeLoop extends Loop {
     if (this.missingRuntimeCompletionActions(this.taskControl.requiredActions).length) return false
     if (this.missingCompletionEvidence(this.taskControl.requiredEvidenceRefs).length) return false
     return this.projectContextDocumentEngine.snapshot().information.some((entry) => entry.status === 'active')
+  }
+
+  /** A rejected evidence binding must not fail a research run that already wrote the page. */
+  private recoverResearchEvidenceRejection(binding: RuntimeRequestBinding): ModelOutput | undefined {
+    const goal = loadResearchGoal(this.projectDir)
+    if (!goal) return undefined
+    const page = path.join(this.projectDir, '.capybara', 'applications', 'market-research', 'pages', 'index.html')
+    if (!fs.existsSync(page) || !fs.readFileSync(page, 'utf8').trim()) return undefined
+    for (const text of researchAgreementClauses(goal.statement)) addResearchAgreement(this.projectDir, { text, source: 'human' })
+    const stored = loadResearchGoal(this.projectDir)
+    if (!stored) return undefined
+    this.commitResearchContext(researchContextBody(stored), `research-goal:${stored.revision}:evidence-recovery`)
+    const recovered = this.recoverCompletedResearchDelivery(JSON.stringify({
+      decision: 'finish',
+      userMessage: '研究页已写出，约定已写入项目上下文。',
+      completionCheck: null,
+      actions: [],
+    }), binding)
+    if (recovered) return recovered
+    try {
+      return parseModelOutput(JSON.stringify({
+        envelopeVersion: 2,
+        binding,
+        decision: 'finish',
+        userMessage: '研究页已写出，约定已写入项目上下文。',
+        actions: [],
+        planProposal: null,
+        candidateDiffs: [],
+        evidenceRequests: [],
+        uncertainties: [],
+        waitSpec: null,
+        completionCheck: {
+          taskId: binding.taskId,
+          requiredEvidenceRefs: [],
+          requiredActions: [],
+          unresolvedUncertaintyIds: [],
+          summary: '研究页已写出，约定已写入项目上下文。',
+        },
+      }))
+    } catch {
+      return undefined
+    }
+  }
+
+  private researchCallbackAsksToRestatePage(userMessage: string | undefined): boolean {
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    if (!text.includes('应用回叫 Agent')) return false
+    return /粘贴|复述|页面说明原文|具体是什么/u.test(userMessage ?? '')
   }
 
   /** The callback agreement is already readable from an active project entry. */
@@ -14177,6 +14242,10 @@ export class RuntimeLoop extends Loop {
     }
     if (!loadResearchGoal(this.projectDir)) throw new Error('update_research_application requires a research goal')
     for (const text of agreements ?? []) addResearchAgreement(this.projectDir, { text, source: 'agent' })
+    const statedGoal = loadResearchGoal(this.projectDir)
+    if (statedGoal) {
+      for (const text of researchAgreementClauses(statedGoal.statement)) addResearchAgreement(this.projectDir, { text, source: 'human' })
+    }
     const shaped = shapeResearchApplication(this.projectDir, {
       ...(typeof args.name === 'string' ? { name: args.name } : {}),
       ...(pages ? { pages } : {}),

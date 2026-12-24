@@ -267,7 +267,7 @@ function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, resear
     id: `${project.id}:application`,
     projectId: project.id,
     name: hasResearch ? `${research?.ticker ?? "个股"} 行情看板` : hasRuntimeApplication ? runtimeApplicationName : "项目应用",
-    version: research?.application?.versionId ? `${research.application.versionId} · ${research.status === "succeeded" ? "已发布" : research.status}` : runtimeVersion,
+    version: researchLoop?.application?.versionId ? `${researchLoop.application.versionId} · 已写出` : research?.application?.versionId ? `${research.application.versionId} · ${research.status === "succeeded" ? "已发布" : research.status}` : runtimeVersion,
     status: appStatus,
     address: research?.application?.address ?? runtimeAddress,
     blocks: [
@@ -545,7 +545,7 @@ export default function WorkbenchPage() {
   const applicationInstance = applicationRuntime?.instances.find((item) => ["running", "health_checking", "starting", "degraded"].includes(item.status)) ?? applicationRuntime?.instances.at(-1);
   const applicationInstanceLive = Boolean(applicationInstance && ["running", "health_checking", "starting", "degraded"].includes(applicationInstance.status));
   const applicationPublished = Boolean(marketResearch?.application?.address || applicationRuntime?.manifest);
-  const applicationPublishLabel = marketResearch?.application?.address ? "已发布" : applicationRuntime?.manifest ? "已登记" : "未发布";
+  const applicationPublishLabel = researchApplication?.application?.versionId || marketResearch?.application?.address ? "已发布" : applicationRuntime?.manifest ? "已登记" : "未发布";
   const applicationViewLabel = browserViewInstanceId ? (applicationLayout === "full" ? "已展开" : "侧栏") : "未打开";
   const applicationLayoutAvailable = applicationPublished;
   const applicationStatusLabel = capabilityStatus
@@ -894,9 +894,17 @@ export default function WorkbenchPage() {
           return;
         }
         if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) {
+          if (event.type === "run.state.changed") {
+            const status = (event.payload as { status?: string }).status;
+            if (status === "failed" || status === "completed" || status === "paused" || status === "cancelled") {
+              setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, status: "waiting", lastRun: "刚刚", next: status === "failed" ? "运行失败" : "等待你的指示" } : item) } : current);
+            }
+          }
           if (researchApplicationRefreshFromOtherSession(event, observedSession.current)) {
             const activeDirectoryRef = currentOpaqueDirectoryRef.current;
-            if (activeDirectoryRef) void refreshResearchApplication(activeDirectoryRef);
+            if (activeDirectoryRef) void refreshResearchApplication(activeDirectoryRef).then(() => {
+              if (browserViewInstanceId) void openDashboard();
+            });
           }
           return;
         }
@@ -953,7 +961,9 @@ export default function WorkbenchPage() {
           setActivity(current => ({ ...current, branchQuestions: [] }));
           const activeDirectoryRef = currentOpaqueDirectoryRef.current;
           if (activeDirectoryRef) {
-            void refreshResearchApplication(activeDirectoryRef);
+            void refreshResearchApplication(activeDirectoryRef).then(() => {
+              if (browserViewInstanceId) void openDashboard();
+            });
           }
         }
         if (event.type === "tool.call.completed") {
