@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { workbenchMenus, type WorkbenchApplication, type WorkbenchApplicationBlock, type WorkbenchProject, type WorkbenchThreadEntry } from "@/app/workbench-data";
 import type { ApplicationInstanceView, ApplicationReceiptView, ApplicationRuntimeStatus, BrowserSessionEvent, BrowserSessionState, MarketResearchHostResult, ProductCapabilityStatus, RegisteredProject, ResearchApplicationView, SessionDirectorySnapshot } from "@/app/workbench-bridge";
-import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
+import { chatTextFromEvent, createChatFrame, createRuntimeCommandFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, sessionViewAfterRun, shouldHandleRuntimeClosed, transcriptFromSnapshot, transcriptMessageFromEvent, type WorkbenchTranscriptMessage } from "@/app/workbench-runtime";
 
 import { activityRows, activityStatus, activityTime, type ActivityRow } from "./runtime-activity";
 import { RuntimeActivityRows } from "./runtime-activity-view";
@@ -199,7 +199,7 @@ function persistedSessions(items: PersistedSessionView[]): WorkbenchProject["ses
     title: item.name?.trim() || "新会话",
     subtitle: `手动会话 · ${item.requestCount ?? 0} 次请求`,
     status: "waiting" as const,
-    lastRun: sessionLastRun(item.updatedAt ?? item.createdAt),
+    lastRun: (item.requestCount ?? 0) > 0 ? (item.updatedAt || item.createdAt ? sessionLastRun(item.updatedAt ?? item.createdAt) : "已运行") : "尚未运行",
     next: "等待你的指示",
   }))
 }
@@ -282,7 +282,9 @@ function localApplicationFor(project: WorkbenchProject, isEmpty: boolean, resear
         ? `${research.application.versionId} · ${runtimeRunning ? "托管实例运行中" : "托管实例已停止；已发布内容仍可打开"}`
         : hasRuntimeApplication
           ? `${runtime?.manifest.versionId ?? "当前版本"} · ${runtimeRunning ? "托管实例运行中" : "已登记，尚未启动"}`
-          : "空白应用已准备 · 尚未启动" },
+          : researchLoop?.application?.versionId
+            ? `${researchLoop.application.versionId} · 研究页已写出`
+            : "空白应用已准备 · 尚未启动" },
     ],
   };
 }
@@ -893,13 +895,14 @@ export default function WorkbenchPage() {
           if (session?.id) { observedSession.current = session.id; observedRuntime.current = senderRuntimeId; setRuntimeSessionId(session.id); setRuntimeError(null); }
           return;
         }
-        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) {
-          if (event.type === "run.state.changed") {
-            const status = (event.payload as { status?: string }).status;
-            if (status === "failed" || status === "completed" || status === "paused" || status === "cancelled") {
-              setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, status: "waiting", lastRun: "刚刚", next: status === "failed" ? "运行失败" : "等待你的指示" } : item) } : current);
-            }
+        if (event.type === "run.state.changed" && event.sessionId) {
+          const status = (event.payload as { status?: string }).status;
+          if (status === "failed" || status === "completed" || status === "paused" || status === "cancelled") {
+            const settled = sessionViewAfterRun(status);
+            setLocalProject((current) => current ? { ...current, sessions: current.sessions.map((item) => item.id === event.sessionId ? { ...item, ...settled } : item) } : current);
           }
+        }
+        if (observedSession.current && event.sessionId && observedSession.current !== event.sessionId) {
           if (researchApplicationRefreshFromOtherSession(event, observedSession.current)) {
             const activeDirectoryRef = currentOpaqueDirectoryRef.current;
             if (activeDirectoryRef) void refreshResearchApplication(activeDirectoryRef).then(() => {

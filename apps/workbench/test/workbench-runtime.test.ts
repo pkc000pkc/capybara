@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { chatTextFromEvent, createChatFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, transcriptFromSnapshot, transcriptMessageFromEvent } from '../src/app/workbench-runtime'
+import { chatTextFromEvent, createChatFrame, parseRuntimeEvent, pendingBranchQuestions, researchApplicationRefreshFromOtherSession, sessionViewAfterRun, transcriptFromSnapshot, transcriptMessageFromEvent } from '../src/app/workbench-runtime'
 
 test('chat frame matches backend runtime command protocol without a project path', () => {
   const frame = createChatFrame('session-1', '整理资料', {
@@ -65,6 +65,11 @@ test('runtime snapshot becomes a durable user-facing transcript', () => {
   ])
   const failed = parseRuntimeEvent(JSON.stringify({ type: 'chat.assistant.failed', payload: { messageId: 'a-2', message: '再次失败' } }))
   assert.equal(transcriptMessageFromEvent(failed)?.body, '再次失败')
+})
+
+test('a completed research run marks the session as finished', () => {
+  assert.deepEqual(sessionViewAfterRun('completed'), { status: 'complete', lastRun: '刚刚', next: '本轮已完成' })
+  assert.equal(sessionViewAfterRun('failed').next, '运行失败')
 })
 
 test('a research page written by the other project session still reloads the application', () => {

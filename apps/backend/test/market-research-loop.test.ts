@@ -1056,6 +1056,70 @@ test('a rule change callback updates the application instead of asking the human
   }
 })
 
+test('a rule change callback writes back before context organization', { timeout: 30_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let callbackStarted = false
+  let organizerDuringCallback = false
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'responses', model: 'loop-test', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      const rendered = request.messages.map((message) => message.content).join('\n')
+      if (/context organizer|Context organizer|上下文组织/i.test(rendered)) {
+        if (callbackStarted) organizerDuringCallback = true
+        return { provider: 'custom', model: 'loop-test', finishReason: 'stop', raw: {}, text: '{}' }
+      }
+      const last = request.messages.at(-1)
+      const userText = [...request.messages].reverse().find((message) => message.role === 'user')?.content ?? ''
+      if (/应用回叫|回叫类型/.test(userText) || /应用回叫|回叫类型/.test(rendered)) {
+        callbackStarted = true
+        return ask(request)
+      }
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+        pages: [{ page_id: 'home', title: '量价异动', sections: ['goal', 'decline', 'data'] }],
+      }, 'shape-before-immediate-callback')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
+    const first = waitForRun(loop, 15_000, 'initial research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-before-immediate-callback'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-before-immediate-callback'), 1)
+    await first
+    const latest = JSON.parse(fs.readFileSync(path.join(project, '.capybara', 'applications', 'market-research', 'state', 'latest.json'), 'utf8')) as { pageUrl?: string }
+    assert.equal(typeof latest.pageUrl, 'string')
+    const response = await fetch(`${latest.pageUrl}api/call-agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'rule_change', text: '请按页面说明调整研究规则' }),
+    })
+    assert.equal(response.status, 202)
+    await waitFor('callback writeback missing', 15_000, async () => {
+      const html = fs.existsSync(researchPagePath(project)) ? fs.readFileSync(researchPagePath(project), 'utf8') : ''
+      const context = loop.exportState().snapshot.projectContextDocumentMarkdown ?? ''
+      return html.includes('回调已处理') && context.includes('回调已处理') ? html : undefined
+    })
+    assert.equal(organizerDuringCallback, false)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /回调已处理/)
+    assert.equal(loadResearchGoal(project)?.agreements.some((item) => item.text.includes('回调已处理')), true)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a research page without a title still writes the application page', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)

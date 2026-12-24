@@ -485,6 +485,50 @@ export class MarketResearchApplication {
     }
   }
 
+  /** Rewrite the page from the bars already stored for this project. */
+  rewriteFromStoredBars(): ResearchApplicationRun | null {
+    const goal = loadResearchGoal(this.projectPath)
+    const application = loadShapedResearchApplication(this.projectPath)
+    if (!goal || !application) return null
+    const stored = readJson<DailyBar[]>(path.join(directoryFor(this.projectPath), 'state', 'bars.json'))
+    const bars = this.latestBars.length ? this.latestBars : Array.isArray(stored) ? stored : []
+    this.latestBars = bars
+    const analysis = analyzeResearchSeries({
+      ticker: goal.ticker,
+      bars,
+      rules: application.rules,
+      agreements: goal.agreements.map((item) => item.text),
+      goalStatement: goal.statement,
+    })
+    const previous = readJson<ResearchApplicationRun>(path.join(directoryFor(this.projectPath), 'state', 'latest.json'))
+    const pagePath = path.join(directoryFor(this.projectPath), 'pages', 'index.html')
+    const run: ResearchApplicationRun = {
+      runId: previous?.runId ?? `run:${randomUUID()}`,
+      trigger: 'agent',
+      status: bars.length ? 'succeeded' : 'partial',
+      startedAt: previous?.startedAt ?? this.now(),
+      completedAt: this.now(),
+      goalId: goal.goalId,
+      goalRevision: goal.revision,
+      goalStatement: goal.statement,
+      ...(goal.ticker ? { ticker: goal.ticker } : {}),
+      versionId: application.versionId,
+      summary: analysis.summary,
+      metrics: analysis.metrics,
+      recommendation: analysis.recommendation,
+      missing: bars.length ? [] : ['market_data'],
+      pagePath,
+      ...(this.pageUrl ? { pageUrl: this.pageUrl } : previous?.pageUrl ? { pageUrl: previous.pageUrl } : {}),
+      pageFileUrl: pathToFileURL(pagePath).href,
+      agreementsApplied: goal.agreements.map((item) => item.text),
+      rulesApplied: [...application.rules],
+    }
+    fs.mkdirSync(path.dirname(pagePath), { recursive: true })
+    fs.writeFileSync(pagePath, renderResearchPage({ goal, application, run, bars }), 'utf8')
+    writeJson(path.join(directoryFor(this.projectPath), 'state', 'latest.json'), run)
+    return run
+  }
+
   async ensureServing(): Promise<void> {
     if (!loadShapedResearchApplication(this.projectPath)) return
     await this.ensureServer()
@@ -536,6 +580,7 @@ export class MarketResearchApplication {
       }
     }
     this.latestBars = bars
+    writeJson(path.join(directoryFor(this.projectPath), 'state', 'bars.json'), bars)
     const analysis = analyzeResearchSeries({
       ticker: goal.ticker,
       bars,

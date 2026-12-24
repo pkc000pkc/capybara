@@ -15,6 +15,13 @@ export type WorkbenchChatFrame = {
   }
 }
 
+/** A settled research run must leave the session list showing that the session has run. */
+export function sessionViewAfterRun(status: string | undefined): { status: "complete" | "waiting"; lastRun: string; next: string } {
+  if (status === "completed") return { status: "complete", lastRun: "刚刚", next: "本轮已完成" };
+  if (status === "failed") return { status: "waiting", lastRun: "刚刚", next: "运行失败" };
+  return { status: "waiting", lastRun: "刚刚", next: "等待你的指示" };
+}
+
 /** A project application can be written by a run in another session of the same project. */
 export function researchApplicationRefreshFromOtherSession(event: { type?: string; sessionId?: string; payload?: unknown }, observedSessionId: string | null): boolean {
   if (!observedSessionId || !event.sessionId || observedSessionId === event.sessionId) return false

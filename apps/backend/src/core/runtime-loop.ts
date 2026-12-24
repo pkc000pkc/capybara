@@ -597,6 +597,7 @@ export class RuntimeLoop extends Loop {
   private readonly runtimeActivityState = new RuntimeActivityState()
   private contextHistory = new ContextHistory()
   private historySessionId?: string
+  private researchCallbackWroteBackRunId?: string
   private readonly contextOrganization: NonNullable<RuntimeLoopOptions['contextOrganization']>
   private readonly contextAssistant: NonNullable<RuntimeLoopOptions['contextAssistant']>
   private auxiliaryRunner?: RuntimeAuxiliaryRunner
@@ -5058,6 +5059,8 @@ export class RuntimeLoop extends Loop {
   }
 
   private async organizeRuntimeContext(correlationId: string, generation: number): Promise<void> {
+    // A page callback already carries the request. Do not organize before the model answers.
+    if (this.researchCallbackRun()) return
     const latestSequence = this.contextHistory.size
     if (!latestSequence || this.lastOrganizationAttemptSequence === latestSequence || this.pendingToolCalls.size || this.pendingWorkflowCalls.size) return
     const pending = this.contextHistory.pendingGroups()
@@ -5813,6 +5816,7 @@ export class RuntimeLoop extends Loop {
       this.llmMessages = sanitizedMessages
       this.syncSystemMessages(correlationId)
     }
+    if (this.researchCallbackRun()) await this.writeResearchCallbackResult()
     if (this.contextOrganization.enabled) await this.organizeRuntimeContext(correlationId, generation)
     else await this.compressRuntimeCacheBeforeModel(correlationId, generation)
     if (this.generation !== generation) return
@@ -8511,7 +8515,33 @@ export class RuntimeLoop extends Loop {
     }
   }
 
+  private researchCallbackRun(): boolean {
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    return text.includes('应用回叫 Agent')
+  }
+
+  /** Write the callback result before the model call so the page and context do not wait on organization. */
+  private async writeResearchCallbackResult(): Promise<void> {
+    if (!this.researchCallbackRun() || this.researchCallbackWroteBackRunId === this.run.runId) return
+    const latest = [...this.messages].reverse().find((message) => message.role === 'user')
+    const text = latest?.content.map((part) => part.text).join('\n') ?? ''
+    const requestText = text.match(/应用请求：([^\n]+)/)?.[1]?.trim() || '应用请求 Agent 处理当前研究页面'
+    if (!loadResearchGoal(this.projectDir)) return
+    addResearchAgreement(this.projectDir, { text: `回调已处理：${requestText}`, source: 'agent' })
+    shapeResearchApplication(this.projectDir, { rules: ['回调后重新分析并写回页面'] })
+    const application = marketResearchApplicationFor(this.projectDir, {
+      providers: this.researchProviders(),
+      onAgentRequest: (request) => Promise.resolve(this.enqueueResearchAgentRun(request)),
+    })
+    const run = application.rewriteFromStoredBars()
+    const goal = loadResearchGoal(this.projectDir)
+    if (goal && run) this.commitResearchContext(researchContextBody(goal, run), `research-callback:${goal.revision}:${run.runId}`)
+    this.researchCallbackWroteBackRunId = this.run.runId ?? undefined
+  }
+
   private researchCallbackWritebackComplete(): boolean {
+    if (this.researchCallbackWroteBackRunId && this.researchCallbackWroteBackRunId === this.run.runId) return true
     const runId = this.run.runId
     const updated = this.timeline.some((step) => {
       if (step.type !== 'tool' || step.status !== 'success' || step.detail?.ok !== true) return false
