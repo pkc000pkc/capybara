@@ -16,5 +16,6 @@
 - `apps/backend/test/market-research-loop.test.ts`：目标持久化、应用版本递增、应用自跑、页面回调、回调后同时写回页面和上下文、重连后恢复页面与回调，以及后续轮次仍能看到约定。
 - `apps/workbench/test/application-agent-callback.test.cjs`：应用会话消息会启动模型运行，不再返回固定回执。
 - 凡是真正调用模型的测试，只从环境变量 `BIGMODEL_API_KEY` 读取智谱密钥，使用仓库已有的 `main-glm` 配置：`glm-5.3-flash`，`https://open.bigmodel.cn/api/paas/v4`。密钥不会写入代码、文档或日志。环境里没有这把密钥时，这些 live 测试跳过。
+- `glm-5.3-flash` 不能关闭思考。运行时对这类模型使用合法的 `reasoning_effort: low`，避免默认 `max` 思考把项目默认的 2000 输出额度用在可见工具调用和 JSON 信封之前。输出被截断时，运行时会要求模型重发完整结果，而不是把半截文本当成最终答复。
 
 桌面壳里的整条点击验收需要单独做。后端和 IPC 测试覆盖闭环机制，但不能代替 Electron 窗口里的人工或脚本点击。

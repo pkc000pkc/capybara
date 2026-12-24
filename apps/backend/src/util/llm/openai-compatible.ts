@@ -126,8 +126,22 @@ function completionTokenParameter(model: string, maxTokens: number | undefined):
     : { max_tokens: maxTokens }
 }
 
+/** GLM-5.3/5.4 force thinking on. `disabled` or `none` is rejected as an illegal parameter. */
+function glmForcedThinkingModel(model: string): boolean {
+  return /^glm-5\.[34](?:-|$)/i.test(model)
+}
+
 function chatModelCompatibilityParameters(model: string, request: Pick<LlmChatRequest, 'maxTokens' | 'reasoningEffort' | 'thinking'>): Record<string, unknown> {
   const parameters: Record<string, unknown> = completionTokenParameter(model, request.maxTokens)
+  if (glmForcedThinkingModel(model)) {
+    // Thinking cannot be turned off. The provider default effort is `max`,
+    // which consumes a small reserved output budget before any visible tool
+    // call or JSON envelope is written. Use the lowest legal effort unless
+    // the caller explicitly asked for a stronger legal value.
+    parameters.thinking = { type: 'enabled' }
+    parameters.reasoning_effort = request.reasoningEffort === 'high' ? 'high' : 'low'
+    return parameters
+  }
   if (request.reasoningEffort !== undefined) parameters.reasoning_effort = request.reasoningEffort
   else if (/^(?:gpt-[56]|o\d)/i.test(model)) parameters.reasoning_effort = 'none'
   if (request.thinking !== undefined) parameters.thinking = request.thinking

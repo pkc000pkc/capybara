@@ -1043,8 +1043,26 @@ test('Chat Completions forwards explicit reasoning controls for provider-compati
       reasoningEffort: 'none', thinking: { type: 'disabled' },
     })
   })
-  assert.equal(requestBody.reasoning_effort, 'none')
-  assert.deepEqual(requestBody.thinking, { type: 'disabled' })
+  assert.equal(requestBody.reasoning_effort, 'low')
+  assert.deepEqual(requestBody.thinking, { type: 'enabled' })
+})
+
+test('Chat Completions keeps GLM-5.3-flash thinking legal and uses low effort by default', async () => {
+  let requestBody: any
+  await withApi((body, path) => {
+    assert.equal(path, '/v1/chat/completions')
+    requestBody = body
+    return { model: body.model, choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }
+  }, async (baseUrl) => {
+    await createLlmService({
+      provider: 'custom', protocol: 'chat-completions', baseUrl, model: 'glm-5.3-flash', maxRetries: 0,
+    }).chat({
+      messages: [{ role: 'user', content: 'Return JSON.' }], responseFormat: 'json', maxTokens: 2000,
+    })
+  })
+  assert.equal(requestBody.max_tokens, 2000)
+  assert.equal(requestBody.reasoning_effort, 'low')
+  assert.deepEqual(requestBody.thinking, { type: 'enabled' })
 })
 
 test('Chat Completions normalizes root JSON-Schema combinators for gpt-6-luna tools', async () => {

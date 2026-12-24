@@ -5846,6 +5846,7 @@ export class RuntimeLoop extends Loop {
       tools: requestTools,
       responseFormat: forceJsonResponse ? 'json' : requestTools.length || controlPlainResponse ? 'text' : 'json',
       maxTokens: outputBudget,
+      ...( /^glm-5\.[34](?:-|$)/i.test(llmConfig.model) ? { reasoningEffort: 'low' as const, thinking: { type: 'enabled' as const } } : {}),
       ...(this.sessionId
         ? {
             clientMetadata: {
@@ -6123,6 +6124,19 @@ export class RuntimeLoop extends Loop {
       responseArtifact.id, diffs, capabilityProjection.execution.activeTaskIds, editOutcomes,
       { project: projectProjection.sourceEntryIds, session: v2Projection.sourceEntryIds })
     let controlText = response.text
+    if (response.finishReason === 'length' && calls.length === 0) {
+      const truncated = controlText.trim()
+      if (this.retryInvalidModelOutput(step, correlationId, llmConfig.maxRetries, responseArtifact.id, truncated,
+        'The previous response hit the output token limit and was truncated. Return one complete ControlEnvelopeV2 JSON object or one native tool call. Keep the visible answer short.')) {
+        return
+      }
+      throw new RuntimeStageError(
+        'model_output_validation',
+        truncated ? 'MODEL_OUTPUT_INVALID' : 'MODEL_OUTPUT_EMPTY',
+        'model output was truncated at the configured token limit; local output repair budget exhausted',
+        true,
+      )
+    }
     const carrierCall = controlCarrier && calls.find(call => call.name === CONTROL_CARRIER.name)
     if (carrierCall) {
       if (calls.length !== 1) {

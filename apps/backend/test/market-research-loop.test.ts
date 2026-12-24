@@ -195,6 +195,52 @@ test('missing managed analysis script does not block the sample pipeline', async
   }
 })
 
+test('a truncated GLM-style response is repaired and the research loop still settles', { timeout: 20_000 }, async () => {
+  const project = temporaryProject()
+  initializeProjectDirectory(project)
+  let calls = 0
+  const llm: RuntimeLlm = {
+    getConfig: () => ({ provider: 'custom', protocol: 'chat-completions', model: 'glm-5.3-flash', baseUrl: 'http://127.0.0.1/unused', timeoutMs: 1000, maxRetries: 0 }),
+    chat: async (request) => {
+      calls += 1
+      if (calls === 1) {
+        assert.equal(request.maxTokens, 2_000)
+        assert.equal(request.reasoningEffort, 'low')
+        assert.deepEqual(request.thinking, { type: 'enabled' })
+        return { provider: 'custom', model: 'glm-5.3-flash', text: '', finishReason: 'length', raw: {} }
+      }
+      const last = request.messages.at(-1)
+      if (last?.role === 'tool') return ask(request)
+      return toolCall('update_research_application', {
+        goal: '研究 000682 近一个月量价',
+        agreements: ['下跌时在页面标注下跌'],
+      }, 'shape-after-truncation')
+    },
+  }
+  const loop = new RuntimeLoop({
+    projectDir: project,
+    sessionId: 'research-session',
+    llm,
+    stepDelayMs: 0,
+    streamDelayMs: 0,
+    contextOrganization: { enabled: false },
+    marketResearchProviders: { marketData: fallingBars },
+  })
+  try {
+    const settled = waitForRun(loop, 15_000, 'truncated research run did not settle')
+    loop.validate(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-truncated-message'))
+    loop.execute(chatCommand('research-session', '请按我的研究目标更新行情应用。', 'research-truncated-message'), 1)
+    await settled
+    assert.equal(fs.existsSync(researchPagePath(project)), true)
+    assert.match(fs.readFileSync(researchPagePath(project), 'utf8'), /研究 000682 近一个月量价/)
+    assert.ok(calls >= 2)
+  } finally {
+    loop.close()
+    await closeMarketResearchApplications()
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
 test('a later agent turn remembers the agreement and the application page follows it', { timeout: 20_000 }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)
@@ -496,7 +542,7 @@ test('reconnecting a session restores the research application page and its agen
 
 const liveGlmKey = process.env.BIGMODEL_API_KEY?.trim()
 
-test('a live GLM turn can shape the research application and remember the agreement', { timeout: 120_000, skip: !liveGlmKey }, async () => {
+test('a live GLM turn can shape the research application and remember the agreement', { timeout: 400_000, skip: !liveGlmKey }, async () => {
   const project = temporaryProject()
   initializeProjectDirectory(project)
   const llm = createLlmService({
@@ -519,14 +565,14 @@ test('a live GLM turn can shape the research application and remember the agreem
   })
   try {
     setResearchGoal(project, { statement: '研究 000682 近一个月量价，下跌时在页面标注下跌', updatedBy: 'human' })
-    const first = waitForRun(loop, 90_000, 'live research run did not settle')
+    const first = waitForRun(loop, 180_000, 'live research run did not settle')
     const instruction = '研究目标已写入项目：研究 000682 近一个月量价，下跌时在页面标注下跌。请调用 update_research_application，根据这个目标创建或更新行情应用，把约定「下跌时在页面标注下跌」写入 agreements，并让应用自己写出页面。不要只在聊天里总结。'
     loop.validate(chatCommand('research-live-session', instruction, 'research-live-goal'))
     loop.execute(chatCommand('research-live-session', instruction, 'research-live-goal'), 1)
     await first
     assert.equal(fs.existsSync(researchPagePath(project)), true)
     assert.match(loop.exportState().snapshot.projectContextDocumentMarkdown ?? '', /下跌时在页面标注下跌|000682/)
-    const later = waitForRun(loop, 90_000, 'live later turn did not settle')
+    const later = waitForRun(loop, 180_000, 'live later turn did not settle')
     loop.validate(chatCommand('research-live-session', '还记得上次约定吗？请继续按约定维护应用页面。', 'research-live-later'))
     loop.execute(chatCommand('research-live-session', '还记得上次约定吗？请继续按约定维护应用页面。', 'research-live-later'), 2)
     await later
